@@ -1,0 +1,98 @@
+# Task packets
+
+One packet = one branch = one PR. Packets are ordered; later packets assume
+earlier ones merged. Each packet lists scope, acceptance criteria, and the
+tests that must exist. The harness stops and reports if an assumption fails
+on Monterey.
+
+## T01 — Package skeleton and config
+
+- Scope: `config.py`, `state.py`, `cli.py` with `status` and `doctor`
+  stubs, typed config with defaults from SPEC.md, state ledger persistence.
+- Accept: config rejects unknown keys and wrong types; state survives a
+  restart; `doctor` prints one line per check with pass/fail.
+- Tests: config validation, state round-trip, CLI smoke.
+
+## T02 — CONNECT proxy
+
+- Scope: `proxy.py`. HTTP CONNECT listener, keepalive both sockets, drain on
+  upstream FIN, per-edge failure counting, strict mode.
+- Accept: a client can fetch HTTPS through the proxy to a local test server;
+  a finished response is not turned into a reset; strict mode fails closed.
+- Tests: fake upstream over loopback; reset-avoidance case; strict-mode case.
+
+## T03 — Egress verification
+
+- Scope: `routes/base.py` verification helper. Fetch an egress-check
+  endpoint through a route and parse exit address and `warp=on`.
+- Accept: unverified exits are reported as unverified, never as success.
+- Tests: canned responses, malformed response, timeout.
+
+## T04 — WARP userspace route
+
+- Scope: `routes/warp.py`. Drive `wgcf` (register, generate) and
+  `wireproxy` (start, stop, restart). Rotation re-registers and verifies the
+  `/64` changed.
+- Accept: on Monterey hardware, doctor's WARP primitive test passes twice in
+  a row with different `/64`s. Blocked until the hardware test in
+  docs/test-plan.md passes.
+- Tests: fake `wgcf`/`wireproxy` binaries on PATH; rotation state machine.
+
+## T05 — Tor route
+
+- Scope: `routes/tor.py`. Attach to 9050/9150, control port 9051/9151,
+  `SIGNAL NEWNYM`, wait for a different exit, 75 s cooldown.
+- Accept: rotation changes the exit or reports failure honestly after the
+  wait budget.
+- Tests: fake control-port server; cooldown enforcement.
+
+## T06 — Pool route
+
+- Scope: `routes/pool.py`. Parse node list (lines or commas), rotate to the
+  next node, verify exit before counting.
+- Accept: a dead node is retired after its failure budget; a verified node
+  becomes active.
+- Tests: node parsing, retirement, verify-before-count.
+
+## T07 — Guard
+
+- Scope: `guard.py`. Tail the client log, match confirmed limit patterns,
+  quiet-window rule for WARP, two-walled-exits rule, launch scan for chats
+  stuck on the limit error.
+- Accept: a synthetic limit line triggers one rotation; a transient 5xx
+  triggers none; two walled verified exits trigger the fallback/pause.
+- Tests: log fixtures for each case, quiet-window timing.
+
+## T08 — Resume
+
+- Scope: `resume.py`. bench-away guards: settle window, cooldown, budgets,
+  stall parking, permission-wait guard, kill switch file.
+- Accept: the guard table in bench-away's README holds here, case by case.
+- Tests: port the bench-away test cases to this module's interface.
+
+## T09 — Lockout clearing (gated)
+
+- Gate: exact `drafts.sqlite` lockout keys confirmed from a real Monterey
+  OpenCode Desktop install. Do not start before the gate clears.
+- Scope: `lockout.py`. Backup first, refuse while the file is held open,
+  delete only the confirmed keys.
+- Tests: fixture database; history rows untouched.
+
+## T10 — launchd and install
+
+- Scope: LaunchAgent template, install/uninstall scripts, state directory
+  setup, `doctor` final pass.
+- Accept: fresh install on Monterey reaches a passing `doctor` for the
+  routes the machine supports; uninstall leaves no agent behind.
+- Tests: plist lint, install dry-run.
+
+## T11 — Relay route (later)
+
+- Scope: `relay://` pool entries, TLS CONNECT to a user-owned VPS relay,
+  sticky egress block with rotation on burn.
+- Accept: relay rotation verifies like every other route.
+
+## T12 — GUI shell (later, optional)
+
+- Scope: pywebview Cocoa shell over the CLI status API. No pythonnet.
+- Accept: runs on Monterey's system WebKit; degrades gracefully.

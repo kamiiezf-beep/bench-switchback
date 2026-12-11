@@ -1,0 +1,17 @@
+# secrets and local state — never commit these
+*.conf
+wgcf-account.toml
+wgcf-profile.conf
+.env
+.env.*
+state/
+*.sqlite
+*.sqlite-journal
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# macOS
+.DS_Store

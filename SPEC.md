@@ -1,0 +1,127 @@
+# Specification
+
+## Goal
+
+On macOS Monterey (12.x), Intel or Apple Silicon, keep a coding-agent session
+moving across free-tier limit walls by rotating the egress address requests
+leave from, then resuming the waiting chat. One command installs it, one
+command checks it, one file stops it.
+
+## Target hardware
+
+MacBook Pro 13-inch (2016), dual-core Intel i5, 8 GB RAM, Monterey 12.7.6,
+x86_64. Budgets: daemon idle RAM under 150 MB, no component may assume a
+VM, and every external binary needs an x86_64 build. Apple Silicon support
+is welcome but never at the cost of the Intel path.
+
+## Non-goals
+
+- No full-tunnel TUN mode and no NetworkExtension. Proxy mode only.
+- No kernel or root requirement for the default routes. Userspace only.
+- No GUI in v1. CLI plus a status command. A pywebview shell is a later task.
+- No claim that rotation always works. If every reachable exit shares a spent
+  allowance, the wall is real and the tool must say so.
+
+## Components
+
+### 1. Local CONNECT proxy
+
+- Listens on `127.0.0.1:41987` (configurable).
+- Accepts HTTP CONNECT, forwards to the active route's upstream.
+- Keeps TCP alive on both sockets, drains the client on upstream FIN so a
+  finished response is not turned into a reset.
+- Tracks per-edge failures and fails over to the next edge in the route.
+- Strict mode: fail the request instead of falling back to a direct
+  connection. Off by default.
+
+### 2. Routes
+
+Each route implements: `start()`, `rotate() -> new_exit`, `current_exit()`,
+`health()`. A rotation counts only after the new exit address is verified
+from outside (egress check), never on the route's own say-so.
+
+- **warp-userspace**: `wgcf` registers a free WARP account and generates a
+  WireGuard profile; `wireproxy` serves it as a local SOCKS5/HTTP proxy.
+  Rotation = re-register, regenerate, restart wireproxy, verify the `/64`
+  changed. Needs UDP 2408 egress.
+- **tor**: attach to Tor Browser on 9150 or run the Expert Bundle daemon on
+  9050. Rotation = `SIGNAL NEWNYM` on the control port (9051/9151), wait for
+  a different exit. Expect shared, often pre-spent exits.
+- **pool**: user-supplied SOCKS5/HTTP nodes, one per line. Rotation = next
+  node, exit verified before it counts.
+- **relay**: later task. A `relay://` string in the pool config, CONNECT
+  tunnel to a VPS the user owns.
+
+### 3. Guard
+
+- Watches the client log (`~/.local/share/opencode/log/opencode.log` for
+  OpenCode; pluggable log patterns for other clients).
+- Decides when a limit error is real (confirmed pattern, not a transient
+  5xx) and drives rotation.
+- WARP rotations wait for the session to go quiet first, because reconnecting
+  resets live sockets. Tor and pool rotations are immediate, with a 75 s
+  cooldown.
+- If two confirmed new addresses both come back walled, the allowance is not
+  following the address: on WARP, fall back to Tor; otherwise pause for the
+  allowance window, then resume waiting chats.
+- On launch, scan for chats whose last message is the limit error and queue
+  them.
+
+### 4. Lockout clearing
+
+- OpenCode Desktop writes lockout rows into
+  `~/Library/Application Support/ai.opencode.desktop/drafts.sqlite`.
+- After a verified rotation, delete only the lockout keys. Never touch chat
+  history. Back the file up before the first edit, and refuse to edit while
+  OpenCode holds it open.
+- Exact key names are an open task: confirm from a real Monterey install
+  before shipping this component. Until confirmed, this component ships
+  disabled.
+
+### 5. Resume
+
+- Send `continue` to the chat that was waiting, following the bench-away
+  guards: settle window, cooldown, per-session and hourly budgets, stall
+  detection (three no-answer idles park the session), permission-wait guard,
+  archived/child/fork guard, and the `.opencode/away.off` kill switch.
+- Where the client exposes a server API, use it. AppleScript/`osascript`
+  reload is the fallback for Desktop.
+
+### 6. Doctor
+
+`bench-switchback doctor` checks, and reports pass/fail per line:
+
+- macOS version and architecture (`sw_vers`, `uname -m`)
+- Python version
+- `wgcf` and `wireproxy` present and runnable
+- Tor daemon reachable, control port answers
+- proxy port free or owned by us
+- egress check returns `warp=on` on the WARP route
+- client log path exists; client version and its macOS floor
+- stale pause/lock files
+
+### 7. Persistence
+
+- launchd LaunchAgent (user) for the guard. No root daemon in v1.
+- State in `~/Library/Application Support/bench-switchback/`.
+- Kill switch file checked every guard tick.
+
+## Acceptance criteria for v1
+
+1. On a Monterey machine, `doctor` passes the WARP primitive test: egress
+   shows `warp=on`, re-register changes the `/64`.
+2. A limit error in the client log triggers exactly one verified rotation,
+   then one resume, with the session quiet rule honored on WARP.
+3. Tor rotation changes the exit and the guard respects the 75 s cooldown.
+4. Kill switch stops all sends within one tick.
+5. All tests pass with `python3 -m unittest discover -s tests`.
+6. Nothing in the default path needs root, a TUN device, or the official
+   WARP client.
+
+## Open questions
+
+- Which client runs on Monterey in practice (older OpenCode, pi Node lane,
+  Aider)? Hardware test decides. See docs/test-plan.md.
+- Exact `drafts.sqlite` lockout keys on macOS.
+- Whether `wgcf` registration still succeeds from Monterey networks in 2026.
+- Node floor for pi on Monterey.
