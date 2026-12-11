@@ -2,6 +2,20 @@
 
 Newest first. Superseded decisions are marked, not deleted.
 
+## 2026-12-11 — Browser lane review adopted
+
+ChatGPT's browser-lane review (docs/reviews/browser-lane-review.md)
+is adopted: routing policy stays separate from state-machine
+ownership; strict-mode vocabulary is proxy_required /
+explicit_direct_allowed / blocked with no implicit DIRECT in
+generated PAC; SOCKS5 remote DNS is explicit and verified; the
+WebRTC/UDP limit of a TCP proxy is documented, not hidden. Browser
+pins: Firefox ESR 140.x primary; Chrome pinned to 150 on Monterey
+(151+ requires macOS 13, verified by the lead); Chromium derivatives
+UNKNOWN until checked. T15 stays after the core; T00a gains browser
+launch checks. T01 gains documented forward-compatibility only:
+versioned config schema and strict-mode semantics.
+
 ## 2026-12-11 — Consensus starting path; pi-bansos is not route authority
 
 Lead and reviewer converged (docs/reviews/consensus-starting-path.md):

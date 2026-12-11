@@ -146,13 +146,30 @@ clients. Browsers already speak HTTP CONNECT and SOCKS5, so this lane
 needs routing rules, not a new engine:
 
 - Per-target rules map a host or host pattern to a route (WARP, Tor,
-  pool, or direct). Rules live in config; unknown targets follow the
-  configured default, which is fail-closed unless the owner sets
-  otherwise.
+  pool). Rules live in config. Routing policy only answers "which
+  route is requested?"; the state machine authorizes transitions and
+  remains the only transition authority. Route changes never silently
+  migrate existing TCP connections.
+- Strict-mode semantics: every target resolves to `proxy_required`,
+  `explicit_direct_allowed`, or `blocked`. Unknown target, missing
+  route, unavailable route, pending verification, handshake failure,
+  invalid PAC output, and in-progress transitions reject. Generated
+  PAC never contains an implicit `DIRECT` fallback. Host matching
+  normalizes case, trailing dots, IDN, ports, and IP literals; exact
+  beats suffix beats wildcard; ambiguous matches fail closed; no
+  substring matching.
 - A SOCKS5 listener sits beside the CONNECT listener for browsers and
-  tools that prefer SOCKS5 (Firefox supports per-profile SOCKS5 with
-  remote DNS natively; Chromium-family browsers use a PAC file or a
-  proxy extension pointed at the local listener).
+  tools that prefer SOCKS5, with remote DNS explicitly enabled and
+  verified (never rely on browser defaults). Firefox ESR 140.x is
+  the primary browser (native per-profile SOCKS5). Chromium-family
+  browsers use `--proxy-server` or a generated PAC file from a
+  dedicated profile and documented launcher; Chrome is pinned to 150
+  on Monterey (151+ requires macOS 13).
+- Honest boundary: a TCP proxy cannot contain UDP. WebRTC/STUN
+  traffic may bypass the proxy; browser mode is not a full-tunnel
+  leak-proof mechanism without root/TUN. v1 documents this, tests it
+  with a controlled STUN endpoint, and ships a strict browser
+  profile that restricts WebRTC where practical.
 - Rotation for a browser target verifies IP, country, and ASN from
   outside, same as the coding-client path. There is no resume step
   for browsers; the guard rotates on owner command or on a detected
