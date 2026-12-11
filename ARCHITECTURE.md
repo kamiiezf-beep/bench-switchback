@@ -34,6 +34,29 @@ variables. Everything upstream of the CONNECT proxy may speak SOCKS5.
 | `state.py` | persisted ledger: sends, rotations, stuck sessions |
 | `cli.py` | `doctor`, `start`, `stop`, `status`, `rotate`, `test-egress` |
 
+## State ledger
+
+`state.py` owns the versioned ledger and is the only writer. A write goes
+through `StateStore.commit(state)`, which re-reads the file and refuses any
+change the transition table, the counter rules or the rollover policy does not
+allow. Reading is open to every module.
+
+- Budgets only grow. The hourly window may move forward only along the policy
+  in `State.window_at`: a rollover within the five-minute slack after the hour
+  (`CLOCK_JUMP_SLACK_S = 300.0`) resets the count, a larger forward jump
+  restarts the window and keeps the spent count, and a backward move is
+  refused. A one-second move is not a rollover.
+- A parked session cannot be un-parked by a write. Recovery re-checks the
+  route first; that operation lands with the session-recovery packet.
+- The session table holds at most 500 chats (`MAX_SESSIONS`) and never evicts,
+  because eviction would refund a session budget. At the cap, tracking a new
+  chat fails with `StateError`. An operator who reaches 500 tracked chats must
+  reset or finish one before another chat can be tracked.
+- One writer per ledger. `StateStore` does not lock the file, so two daemons on
+  the same state path lose writes and can interleave budgets. T10 enforces a
+  single daemon instance (lock or pid check); until T10, starting a second
+  writer is unsupported.
+
 ## Rotation pipeline
 
 1. Guard sees a confirmed limit pattern in the client log.
