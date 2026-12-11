@@ -10,7 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from bench_switchback import egress
 from bench_switchback.config import EgressConfig
 from bench_switchback.egress import (
+    CHANGED,
+    CHANGE_STATUSES,
     DISAGREEMENT,
+    UNCHANGED,
+    UNVERIFIED,
     INCOMPLETE,
     INVALID_CONFIG,
     MALFORMED,
@@ -361,29 +365,52 @@ class QuorumTest(unittest.TestCase):
 
 
 class CompareTest(unittest.TestCase):
-    def test_first_verification_cannot_prove_a_change(self):
+    def test_first_verification_is_unverified_not_unchanged(self):
         result = compare_exit(exit_of("203.0.113.7"), None)
+        self.assertEqual(result.status, UNVERIFIED)
         self.assertFalse(result.changed)
         self.assertIn("no recorded previous exit", result.detail)
 
-    def test_same_ipv4_is_not_a_change(self):
-        self.assertFalse(compare_exit(exit_of("203.0.113.7"), "203.0.113.7").changed)
+    def test_same_ipv4_is_unchanged(self):
+        result = compare_exit(exit_of("203.0.113.7"), "203.0.113.7")
+        self.assertEqual(result.status, UNCHANGED)
+        self.assertFalse(result.changed)
 
-    def test_different_ipv4_is_a_change(self):
+    def test_different_ipv4_is_changed(self):
         result = compare_exit(exit_of("203.0.113.7"), "198.51.100.9")
+        self.assertEqual(result.status, CHANGED)
         self.assertTrue(result.changed)
         self.assertIn("198.51.100.9", result.detail)
 
-    def test_same_64_with_a_new_host_address_is_not_a_change(self):
+    def test_same_64_with_a_new_host_address_is_unchanged(self):
         result = compare_exit(exit_of("2a09:bac5:1234:5678::1"), "2a09:bac5:1234:5678::99")
+        self.assertEqual(result.status, UNCHANGED)
         self.assertFalse(result.changed)
 
-    def test_different_64_is_a_change(self):
-        self.assertTrue(compare_exit(exit_of("2a09:bac5:1234:5678::1"), "2a09:bac5:aaaa:bbbb::1").changed)
+    def test_different_64_is_changed(self):
+        result = compare_exit(exit_of("2a09:bac5:1234:5678::1"), "2a09:bac5:aaaa:bbbb::1")
+        self.assertEqual(result.status, CHANGED)
+        self.assertTrue(result.changed)
 
-    def test_inconsistent_prefix_cannot_claim_a_match(self):
+    def test_changed_is_only_a_convenience_for_changed_status(self):
+        self.assertIn(UNVERIFIED, CHANGE_STATUSES)
+        self.assertFalse(egress.ExitChange(UNVERIFIED, "no proof").changed)
+        self.assertTrue(egress.ExitChange(CHANGED, "proved").changed)
+
+    def test_every_status_is_in_the_machine_readable_set(self):
+        cases = (
+            (compare_exit(exit_of("203.0.113.7"), "198.51.100.9"), CHANGED),
+            (compare_exit(exit_of("203.0.113.7"), "203.0.113.7"), UNCHANGED),
+            (compare_exit(exit_of("203.0.113.7"), None), UNVERIFIED),
+        )
+        for result, status in cases:
+            self.assertEqual(result.status, status)
+            self.assertIn(result.status, CHANGE_STATUSES)
+
+    def test_inconsistent_prefix_is_unverified_not_unchanged(self):
         broken = exit_of("198.51.100.9", prefix="203.0.113.7")
         result = compare_exit(broken, "203.0.113.7")
+        self.assertEqual(result.status, UNVERIFIED)
         self.assertFalse(result.changed)
         self.assertIn("inconsistent", result.detail)
         self.assertIn("prefix", result.detail)
@@ -391,18 +418,21 @@ class CompareTest(unittest.TestCase):
     def test_inconsistent_prefix_cannot_claim_a_change(self):
         broken = exit_of("203.0.113.7", prefix="198.51.100.0/24")
         result = compare_exit(broken, "203.0.113.7")
+        self.assertEqual(result.status, UNVERIFIED)
         self.assertFalse(result.changed)
         self.assertIn("inconsistent", result.detail)
 
-    def test_inconsistent_family_cannot_claim_a_change(self):
+    def test_inconsistent_family_is_unverified(self):
         broken = exit_of("203.0.113.7", family="ipv6")
         result = compare_exit(broken, "198.51.100.9")
+        self.assertEqual(result.status, UNVERIFIED)
         self.assertFalse(result.changed)
         self.assertIn("family", result.detail)
 
-    def test_ipv6_exit_without_its_64_is_inconsistent(self):
+    def test_ipv6_exit_without_its_64_is_unverified(self):
         broken = exit_of("2a09:bac5:1234:5678::1", prefix=None)
         result = compare_exit(broken, "2a09:bac5:aaaa:bbbb::1")
+        self.assertEqual(result.status, UNVERIFIED)
         self.assertFalse(result.changed)
         self.assertIn("inconsistent", result.detail)
 
@@ -421,26 +451,31 @@ class CompareTest(unittest.TestCase):
             checked_at=broken.checked_at,
         )
         result = compare_exit(broken, "203.0.113.7")
+        self.assertEqual(result.status, UNVERIFIED)
         self.assertFalse(result.changed)
         self.assertIn("not an IP address", result.detail)
 
-    def test_unparsable_previous_exit_cannot_prove_a_change(self):
+    def test_unparsable_previous_exit_is_unverified(self):
         result = compare_exit(exit_of("203.0.113.7"), "unknown")
+        self.assertEqual(result.status, UNVERIFIED)
         self.assertFalse(result.changed)
         self.assertIn("not an IP address", result.detail)
 
     def test_expected_value_matches(self):
         result = compare_exit(exit_of("203.0.113.7"), "198.51.100.9", expected="203.0.113.7")
+        self.assertEqual(result.status, CHANGED)
         self.assertTrue(result.changed)
         self.assertIn("expected", result.detail)
 
-    def test_expected_value_mismatch(self):
+    def test_expected_value_mismatch_is_unchanged(self):
         result = compare_exit(exit_of("203.0.113.7"), None, expected="198.51.100.9")
+        self.assertEqual(result.status, UNCHANGED)
         self.assertFalse(result.changed)
         self.assertIn("does not match", result.detail)
 
-    def test_unparsable_expected_value(self):
+    def test_unparsable_expected_value_is_unverified(self):
         result = compare_exit(exit_of("203.0.113.7"), None, expected="exit-seven")
+        self.assertEqual(result.status, UNVERIFIED)
         self.assertFalse(result.changed)
         self.assertIn("not an IP address", result.detail)
 

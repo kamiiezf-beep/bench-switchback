@@ -15,6 +15,9 @@ Every failure is a value with a kind, so no exception escapes `verify_exit`.
 and `timeout` mean it did not answer; `quorum_not_met` means too few usable
 answers; `incomplete` means the usable answers carried no country or no ASN.
 
+A comparison returns `changed`, `unchanged` or `unverified`, and `unverified`
+is fail-closed: no rotation decision may rest on it.
+
 An IPv6 exit is recorded with its /64 prefix, because a WARP rotation is proven
 by a new /64, not by a new host address inside the same prefix. Source answers
 are JSON objects or `key=value` lines (the Cloudflare trace format). Country is
@@ -109,10 +112,29 @@ class EgressFailure:
 EgressResult = VerifiedExit | EgressFailure
 
 
+CHANGED = "changed"
+UNCHANGED = "unchanged"
+UNVERIFIED = "unverified"
+CHANGE_STATUSES = (CHANGED, UNCHANGED, UNVERIFIED)
+
+
 @dataclass(frozen=True)
 class ExitChange:
-    changed: bool
+    """Machine-readable outcome of a comparison.
+
+    `status` is the contract: `changed` and `unchanged` are proven results,
+    while `unverified` means the comparison could not be trusted (no recorded
+    exit, unparsable address, inconsistent family or prefix). Callers must
+    treat `unverified` as fail-closed: no rotation decision may rest on it.
+    `changed` is a convenience that is true only for `changed`.
+    """
+
+    status: str
     detail: str
+
+    @property
+    def changed(self) -> bool:
+        return self.status == CHANGED
 
 
 class _ParseError(ValueError):
@@ -431,7 +453,9 @@ def compare_exit(
     """
     current_key = exit_key(current.address)
     if current_key is None:
-        return ExitChange(False, f"verified exit address {current.address!r} is not an IP address")
+        return ExitChange(
+            UNVERIFIED, f"verified exit address {current.address!r} is not an IP address"
+        )
     parsed = ipaddress.ip_address(current.address.strip())
     wanted_family = "ipv6" if parsed.version == 6 else "ipv4"
     wanted_prefix = (
@@ -439,31 +463,31 @@ def compare_exit(
     )
     if current.family != wanted_family:
         return ExitChange(
-            False,
+            UNVERIFIED,
             f"verified exit metadata is inconsistent: family {current.family!r} "
             f"for {current.address}",
         )
     if current.prefix != wanted_prefix:
         return ExitChange(
-            False,
+            UNVERIFIED,
             f"verified exit metadata is inconsistent: prefix {current.prefix!r} "
             f"for {current.address}",
         )
     if expected is not None:
         wanted = exit_key(expected)
         if wanted is None:
-            return ExitChange(False, f"expected exit {expected!r} is not an IP address")
+            return ExitChange(UNVERIFIED, f"expected exit {expected!r} is not an IP address")
         if current_key == wanted:
-            return ExitChange(True, f"exit matches the expected {expected}")
-        return ExitChange(False, f"exit {current.address} does not match the expected {expected}")
+            return ExitChange(CHANGED, f"exit matches the expected {expected}")
+        return ExitChange(UNCHANGED, f"exit {current.address} does not match the expected {expected}")
     if previous is None:
-        return ExitChange(False, "no recorded previous exit: a change cannot be proven")
+        return ExitChange(UNVERIFIED, "no recorded previous exit: a change cannot be proven")
     recorded = exit_key(previous)
     if recorded is None:
-        return ExitChange(False, f"recorded previous exit {previous!r} is not an IP address")
+        return ExitChange(UNVERIFIED, f"recorded previous exit {previous!r} is not an IP address")
     if current_key == recorded:
-        return ExitChange(False, f"exit is unchanged at {current.address}")
-    return ExitChange(True, f"exit changed from {previous} to {current.address}")
+        return ExitChange(UNCHANGED, f"exit is unchanged at {current.address}")
+    return ExitChange(CHANGED, f"exit changed from {previous} to {current.address}")
 
 
 _MAX_HEAD = 65536

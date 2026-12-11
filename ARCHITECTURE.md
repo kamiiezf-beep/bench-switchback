@@ -74,8 +74,12 @@ the result to the state machine, which commits it through `StateStore.commit`.
   config gate itself (two independent hosts, majority quorum, positive
   timeout), so a hand-built config cannot buy a verified exit.
 - A change is compared on a key derived from the verified address, not from
-  the metadata beside it. An inconsistent family or prefix is refused instead
-  of trusted.
+  the metadata beside it. `compare_exit` returns a machine-readable status:
+  `changed`, `unchanged`, or `unverified`. Inconsistent family or prefix
+  metadata, an unparsable address, and a missing or unparsable recorded exit
+  all give `unverified`; they are never reported as `unchanged`. Callers must
+  treat `unverified` as fail-closed: no rotation decision may rest on it. The
+  boolean `changed` is a convenience that is true only for `changed`.
 - Answers are JSON objects or `key=value` lines (Cloudflare trace). Country is
   read only from ISO-style keys; a full country name is never guessed.
 - IPv6 is recorded with its /64 prefix, and a change is compared on the /64;
