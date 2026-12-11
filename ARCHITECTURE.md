@@ -32,6 +32,7 @@ variables. Everything upstream of the CONNECT proxy may speak SOCKS5.
 | `doctor.py` | environment checks, one line per check |
 | `config.py` | config load/validate, typed keys only |
 | `state.py` | persisted ledger: sends, rotations, stuck sessions |
+| `egress.py` | outside proof of the exit: sources, quorum, /64, typed failures |
 | `cli.py` | `doctor`, `start`, `stop`, `status`, `rotate`, `test-egress` |
 
 ## State ledger
@@ -56,6 +57,28 @@ allow. Reading is open to every module.
   the same state path lose writes and can interleave budgets. T10 enforces a
   single daemon instance (lock or pid check); until T10, starting a second
   writer is unsupported.
+
+## Egress verification
+
+`egress.py` proves the current exit from outside: address, family, country and
+ASN. It verifies only. It never rotates and never writes state; a caller hands
+the result to the state machine, which commits it through `StateStore.commit`.
+
+- Sources are HTTPS and independent by host, from the `egress` config section.
+  A quota asks each source through the route's SOCKS5/HTTP endpoint, or direct
+  when no route is set.
+- Quorum is a majority of the configured sources and is a floor, not a vote:
+  every usable answer must agree on the exit address, country, ASN and warp
+  flag. Disagreement is a typed failure that carries every answer. Nothing is
+  averaged and no majority hides a lying source.
+- Answers are JSON objects or `key=value` lines (Cloudflare trace). Country is
+  read only from ISO-style keys; a full country name is never guessed.
+- IPv6 is recorded with its /64 prefix, and a change is compared on the /64;
+  IPv4 is compared on the address. An exit is changed only against the
+  recorded previous exit or an explicitly expected value.
+- Failures are values with a kind: `unreachable`, `timeout`, `malformed`,
+  `disagreement`, `quorum_not_met`, `incomplete`. No exception escapes
+  `verify_exit`, and no failure is reported as a verified exit.
 
 ## Rotation pipeline
 

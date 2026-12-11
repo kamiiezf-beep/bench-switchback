@@ -6,9 +6,11 @@ check ran and the machine is not ready. Each check names exactly what it
 proved: a binary on PATH is reported as found, not as working; the Tor control
 port is reported as a TCP listener, not as a working control protocol.
 
-`probe_environment` has two side effects: it creates the app state directory to
-test writability (the daemon creates it anyway), and it binds and connects
-loopback sockets only. It sends no traffic and changes no state.
+`probe_environment` has three side effects: it creates the app state
+directory to test writability (the daemon creates it anyway), it binds and
+connects loopback sockets, and it fetches the configured egress sources over
+the network to prove the current exit. The egress fetch is the only traffic the
+doctor sends, and it changes no state. Tests pass a fake transport.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from pathlib import Path
 from typing import Mapping
 
 from .config import Config, app_home, load_config
+from .egress import EgressFailure, Transport, VerifiedExit, verify_exit
 from .state import StateStore
 
 PASS = "PASS"
@@ -49,6 +52,7 @@ class Environment:
     lockout_enabled: bool
     guard_pattern_configured: bool
     route: str
+    egress: VerifiedExit | EgressFailure | None = None
 
 
 @dataclass(frozen=True)
@@ -152,13 +156,21 @@ def run_checks(env: Environment) -> tuple[CheckResult, ...]:
         )
     )
 
-    results.append(
-        CheckResult(
-            "egress",
-            UNKNOWN,
-            "no route built yet; egress verification lands in T03",
+    if env.egress is None:
+        results.append(CheckResult("egress", UNKNOWN, "verification did not run; no exit is proven"))
+    elif isinstance(env.egress, EgressFailure):
+        results.append(CheckResult("egress", FAIL, f"{env.egress.kind}: {env.egress.detail}"))
+    else:
+        verified = env.egress
+        total = len(verified.sources) + len(verified.notes)
+        results.append(
+            CheckResult(
+                "egress",
+                PASS,
+                f"{verified.address} ({verified.country}, {verified.asn}, {verified.family}) "
+                f"via {verified.via}; {len(verified.sources)} of {total} sources agreed",
+            )
         )
-    )
 
     results.append(
         CheckResult(
@@ -242,7 +254,10 @@ def _writable(home: Path) -> bool:
     return True
 
 
-def probe_environment(config_path: Path | None = None) -> Environment:
+def probe_environment(
+    config_path: Path | None = None,
+    egress_transport: Transport | None = None,
+) -> Environment:
     config, config_issues = load_config(config_path)
     cfg = config or Config()
     home = app_home()
@@ -273,4 +288,5 @@ def probe_environment(config_path: Path | None = None) -> Environment:
         lockout_enabled=cfg.lockout.enabled,
         guard_pattern_configured=bool(cfg.guard.limit_pattern),
         route=cfg.route.name,
+        egress=verify_exit(cfg.egress, transport=egress_transport),
     )

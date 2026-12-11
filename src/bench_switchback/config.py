@@ -42,6 +42,15 @@ STRICT_MODES = (STRICT_PROXY_REQUIRED, STRICT_EXPLICIT_DIRECT, STRICT_BLOCKED)
 
 CONFIG_SCHEMA_VERSION = 1
 
+EGRESS_PROXY_SCHEMES = ("socks5", "socks5h", "http")
+# Three independent flat-answer sources. ipinfo's `org` carries the ASN,
+# ipapi has a flat `asn`, and the Cloudflare trace adds the warp flag.
+DEFAULT_EGRESS_SOURCES = (
+    "https://ipinfo.io/json",
+    "https://ipapi.co/json",
+    "https://www.cloudflare.com/cdn-cgi/trace",
+)
+
 # version -> function upgrading a raw config table to the next version. A
 # future routing section lands here as version 2, so an existing config keeps
 # working instead of being rejected or rewritten by hand.
@@ -108,6 +117,16 @@ class ResumeConfig:
 
 
 @dataclass(frozen=True)
+class EgressConfig:
+    sources: tuple[str, ...] = DEFAULT_EGRESS_SOURCES
+    quorum: int = 2
+    timeout_s: int = 5
+    max_body_bytes: int = 65536
+    # Empty means direct. A route supplies its own SOCKS5/HTTP endpoint.
+    proxy: str = ""
+
+
+@dataclass(frozen=True)
 class LockoutConfig:
     enabled: bool = False
     db_path: str = "~/Library/Application Support/ai.opencode.desktop/drafts.sqlite"
@@ -122,6 +141,7 @@ class Config:
     guard: GuardConfig = field(default_factory=GuardConfig)
     resume: ResumeConfig = field(default_factory=ResumeConfig)
     lockout: LockoutConfig = field(default_factory=LockoutConfig)
+    egress: EgressConfig = field(default_factory=EgressConfig)
 
 
 Validator = Callable[[Any], "str | None"]
@@ -190,6 +210,54 @@ def _nodes(value: list[Any]) -> str | None:
     return None
 
 
+def _egress_sources(value: list[Any]) -> str | None:
+    hosts: set[str] = set()
+    for source in value:
+        if not isinstance(source, str):
+            return "every source must be a string"
+        try:
+            parts = urlsplit(source)
+            parts.port
+        except ValueError as exc:
+            return f"source {source!r}: invalid URL ({exc})"
+        if parts.scheme != "https":
+            return f"source {source!r}: must be https; a plain-HTTP answer can be rewritten in transit"
+        if parts.username is not None or parts.password is not None:
+            return f"source {source!r}: must not carry credentials"
+        if parts.fragment:
+            return f"source {source!r}: must not carry a fragment"
+        if not parts.hostname:
+            return f"source {source!r}: needs a host"
+        if parts.hostname in hosts:
+            return (
+                f"source {source!r}: duplicate host {parts.hostname!r}; "
+                "quorum needs independent sources"
+            )
+        hosts.add(parts.hostname)
+    return None
+
+
+def _egress_proxy(value: str) -> str | None:
+    if value == "":
+        return None
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        return f"invalid proxy URL ({exc})"
+    if parts.scheme not in EGRESS_PROXY_SCHEMES:
+        return f"scheme must be one of {', '.join(EGRESS_PROXY_SCHEMES)}, got {parts.scheme!r}"
+    if parts.username is not None or parts.password is not None:
+        return "must not carry a username or password; keep credentials out of the config"
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return "must be scheme://host:port with no path, query or fragment"
+    if not parts.hostname or port is None:
+        return "needs a host and a port"
+    if not 0 < port <= 65535:
+        return "port out of range"
+    return None
+
+
 def _limit_pattern(value: str) -> str | None:
     if value == "":
         return None
@@ -242,6 +310,13 @@ _SPEC: dict[str, dict[str, tuple[type, Validator, Any]]] = {
     "lockout": {
         "enabled": (bool, _ok, False),
         "db_path": (str, _nonempty, "~/Library/Application Support/ai.opencode.desktop/drafts.sqlite"),
+    },
+    "egress": {
+        "sources": (list, _egress_sources, DEFAULT_EGRESS_SOURCES),
+        "quorum": (int, _int_range(1, 10), 2),
+        "timeout_s": (int, _int_range(1, 60), 5),
+        "max_body_bytes": (int, _int_range(1024, 1 << 20), 65536),
+        "proxy": (str, _egress_proxy, ""),
     },
 }
 
@@ -319,6 +394,8 @@ def parse_config(raw: dict[str, Any]) -> tuple[Config | None, list[str]]:
         issues.append(
             "route.name: 'pool' selected but pool.nodes is empty; add a node or choose another route"
         )
+    if not issues:
+        issues.extend(_egress_quorum_issues(sections["egress"]))
     if issues:
         return None, issues
     config = Config(
@@ -329,8 +406,31 @@ def parse_config(raw: dict[str, Any]) -> tuple[Config | None, list[str]]:
         guard=GuardConfig(**sections["guard"]),
         resume=ResumeConfig(**sections["resume"]),
         lockout=LockoutConfig(**sections["lockout"]),
+        egress=EgressConfig(
+            sources=tuple(sections["egress"]["sources"]),
+            quorum=sections["egress"]["quorum"],
+            timeout_s=sections["egress"]["timeout_s"],
+            max_body_bytes=sections["egress"]["max_body_bytes"],
+            proxy=sections["egress"]["proxy"],
+        ),
     )
     return config, []
+
+
+def _egress_quorum_issues(section: dict[str, Any]) -> list[str]:
+    """A quorum must be a majority of at least two independent sources."""
+    count = len(section["sources"])
+    quorum = section["quorum"]
+    if count < 2:
+        return ["egress.sources: at least 2 independent sources are required"]
+    if quorum > count:
+        return [f"egress.quorum: {quorum} is more than the {count} configured sources"]
+    if quorum < count // 2 + 1:
+        return [
+            f"egress.quorum: {quorum} is not a majority of {count} sources; "
+            "a minority could verify an exit"
+        ]
+    return []
 
 
 def load_config(path: Path | None = None) -> tuple[Config | None, list[str]]:
