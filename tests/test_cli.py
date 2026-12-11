@@ -19,8 +19,28 @@ from bench_switchback.doctor import (
     UNKNOWN,
     Environment,
     format_check,
+    probe_environment,
     run_checks,
 )
+from bench_switchback.egress import DISAGREEMENT, TIMEOUT, EgressFailure, VerifiedExit
+
+
+def verified_exit(**overrides) -> VerifiedExit:
+    values = dict(
+        address="203.0.113.7",
+        family="ipv4",
+        prefix=None,
+        country="US",
+        asn="AS64500",
+        warp=None,
+        via="direct",
+        sources=("https://alpha.example/json", "https://beta.example/json"),
+        answers=(),
+        checked_at=1.0,
+        notes=(),
+    )
+    values.update(overrides)
+    return VerifiedExit(**values)
 
 
 def good_environment(**overrides) -> Environment:
@@ -46,6 +66,7 @@ def good_environment(**overrides) -> Environment:
         lockout_enabled=False,
         guard_pattern_configured=True,
         route="warp-userspace",
+        egress=verified_exit(),
     )
     values.update(overrides)
     return Environment(**values)
@@ -56,17 +77,42 @@ class DoctorChecksTest(unittest.TestCase):
         results = run_checks(good_environment())
         self.assertNotIn(FAIL, [result.status for result in results])
         statuses = [result.status for result in results]
-        self.assertEqual(statuses.count(UNKNOWN), 2)
+        self.assertEqual(statuses.count(UNKNOWN), 1)
         for result in results:
             self.assertRegex(format_check(result), r"^(PASS|FAIL|UNKNOWN) [^:]+: .+$")
 
     def test_unbuilt_parts_report_unknown_never_pass(self):
-        results = run_checks(good_environment())
+        results = run_checks(good_environment(egress=None))
         by_name = {result.name: result for result in results}
         self.assertEqual(by_name["egress"].status, UNKNOWN)
         self.assertEqual(by_name["process memory"].status, UNKNOWN)
-        self.assertIn("T03", by_name["egress"].detail)
+        self.assertIn("no exit is proven", by_name["egress"].detail)
         self.assertIn("T14", by_name["process memory"].detail)
+
+    def test_verified_egress_passes_and_names_the_exit(self):
+        results = run_checks(good_environment())
+        check = {result.name: result for result in results}["egress"]
+        self.assertEqual(check.status, PASS)
+        self.assertIn("203.0.113.7", check.detail)
+        self.assertIn("US", check.detail)
+        self.assertIn("AS64500", check.detail)
+        self.assertIn("ipv4", check.detail)
+        self.assertIn("2 of 2 sources agreed", check.detail)
+
+    def test_verified_egress_names_the_missing_sources(self):
+        verified = verified_exit(notes=("https://gamma.example/trace: timeout: slow",))
+        results = run_checks(good_environment(egress=verified))
+        check = {result.name: result for result in results}["egress"]
+        self.assertEqual(check.status, PASS)
+        self.assertIn("2 of 3 sources agreed", check.detail)
+
+    def test_failed_egress_reports_its_kind(self):
+        failure = EgressFailure(DISAGREEMENT, "sources disagree on the exit address", (), 1.0)
+        results = run_checks(good_environment(egress=failure))
+        check = {result.name: result for result in results}["egress"]
+        self.assertEqual(check.status, FAIL)
+        self.assertTrue(check.detail.startswith(f"{DISAGREEMENT}:"))
+        self.assertIn("disagree", check.detail)
 
     def test_missing_binary_fails_one_line_only(self):
         results = run_checks(good_environment(binaries={"wgcf": None, "wireproxy": "/x", "tor": "/y"}))
@@ -128,7 +174,7 @@ class DoctorChecksTest(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 code = cli.doctor()
         self.assertEqual(code, 0)
-        self.assertIn("16 checks: 14 passed, 0 failed, 2 unknown", output.getvalue())
+        self.assertIn("16 checks: 15 passed, 0 failed, 1 unknown", output.getvalue())
         self.assertIn("exit 0 means no FAIL", output.getvalue())
         self.assertIn("not verification", output.getvalue())
 
@@ -157,6 +203,26 @@ class ProbeTest(unittest.TestCase):
 
         with mock.patch("bench_switchback.doctor.socket.socket", side_effect=OSError("no ipv6")):
             self.assertFalse(doctor._port_free("::1", 41987))
+
+
+class EgressProbeTest(unittest.TestCase):
+    def test_probe_passes_the_transport_through_and_keeps_the_result(self):
+        failure = EgressFailure(TIMEOUT, "slow", (), 1.0)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"BENCH_SWITCHBACK_HOME": tmp}
+        ), mock.patch("bench_switchback.doctor.verify_exit", return_value=failure) as verify:
+            env = probe_environment(
+                Path(tmp) / "bench-switchback.toml", egress_transport=mock.sentinel.transport
+            )
+        self.assertEqual(env.egress, failure)
+        verify.assert_called_once()
+        self.assertIs(verify.call_args.kwargs["transport"], mock.sentinel.transport)
+
+    def test_probe_result_reaches_the_doctor_line(self):
+        env = good_environment(egress=None)
+        check = {result.name: result for result in run_checks(env)}["egress"]
+        self.assertEqual(check.status, UNKNOWN)
+        self.assertIn("did not run", check.detail)
 
 
 class StatusTest(unittest.TestCase):

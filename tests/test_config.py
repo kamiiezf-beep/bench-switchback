@@ -196,6 +196,95 @@ class GuardPatternTest(unittest.TestCase):
         self.assertEqual(config.guard.limit_pattern, r"rate limit exceeded")
 
 
+class EgressConfigTest(unittest.TestCase):
+    def test_defaults(self):
+        config = Config()
+        self.assertEqual(len(config.egress.sources), 3)
+        self.assertEqual(config.egress.quorum, 2)
+        self.assertEqual(config.egress.timeout_s, 5)
+        self.assertEqual(config.egress.proxy, "")
+
+    def test_sources_quorum_timeout_and_proxy_accepted(self):
+        config, issues = parse_config(
+            {
+                "egress": {
+                    "sources": ["https://alpha.example/json", "https://beta.example/trace"],
+                    "quorum": 2,
+                    "timeout_s": 3,
+                    "proxy": "socks5h://127.0.0.1:9050",
+                }
+            }
+        )
+        self.assertEqual(issues, [])
+        self.assertEqual(len(config.egress.sources), 2)
+        self.assertEqual(config.egress.timeout_s, 3)
+        self.assertEqual(config.egress.proxy, "socks5h://127.0.0.1:9050")
+
+    def test_plain_http_source_rejected(self):
+        _, issues = parse_config(
+            {"egress": {"sources": ["http://alpha.example/json", "https://beta.example/json"]}}
+        )
+        self.assertTrue(any("must be https" in issue for issue in issues))
+
+    def test_source_with_credentials_rejected(self):
+        _, issues = parse_config(
+            {"egress": {"sources": ["https://user:pass@alpha.example/json", "https://beta.example/json"]}}
+        )
+        self.assertTrue(any("must not carry credentials" in issue for issue in issues))
+
+    def test_duplicate_source_host_rejected(self):
+        _, issues = parse_config(
+            {
+                "egress": {
+                    "sources": ["https://alpha.example/json", "https://alpha.example/other"]
+                }
+            }
+        )
+        self.assertTrue(any("duplicate host" in issue for issue in issues))
+
+    def test_single_source_rejected(self):
+        _, issues = parse_config({"egress": {"sources": ["https://alpha.example/json"]}})
+        self.assertTrue(any("at least 2 independent sources" in issue for issue in issues))
+
+    def test_quorum_above_the_source_count_rejected(self):
+        _, issues = parse_config(
+            {
+                "egress": {
+                    "sources": ["https://alpha.example/json", "https://beta.example/json"],
+                    "quorum": 3,
+                }
+            }
+        )
+        self.assertTrue(any("more than the 2 configured sources" in issue for issue in issues))
+
+    def test_minority_quorum_rejected(self):
+        _, issues = parse_config(
+            {
+                "egress": {
+                    "sources": [
+                        "https://alpha.example/json",
+                        "https://beta.example/json",
+                        "https://gamma.example/json",
+                    ],
+                    "quorum": 1,
+                }
+            }
+        )
+        self.assertTrue(any("not a majority" in issue for issue in issues))
+
+    def test_unknown_egress_key_rejected(self):
+        _, issues = parse_config({"egress": {"source": ["https://alpha.example/json"]}})
+        self.assertTrue(any("egress.source: unknown key" in issue for issue in issues))
+
+    def test_bad_proxy_scheme_rejected(self):
+        _, issues = parse_config({"egress": {"proxy": "https://127.0.0.1:8080"}})
+        self.assertTrue(any("scheme must be one of" in issue for issue in issues))
+
+    def test_proxy_with_a_path_rejected(self):
+        _, issues = parse_config({"egress": {"proxy": "socks5://127.0.0.1:1080/path"}})
+        self.assertTrue(any("no path" in issue for issue in issues))
+
+
 class LoadTest(unittest.TestCase):
     def test_missing_default_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -53,10 +53,12 @@ on Monterey.
 
 ## T03 — Egress verification
 
-- Scope: `routes/base.py` verification helper. Fetch an egress-check
-  endpoint through a route and parse exit address and `warp=on`.
+- Scope: `egress.py` verification helper (work order 2 moved it out of
+  `routes/base.py`). Fetch several independent egress-check endpoints through
+  a route and parse exit address, country, ASN, family, /64 and `warp=on`.
 - Accept: unverified exits are reported as unverified, never as success.
-- Tests: canned responses, malformed response, timeout.
+  Disagreement is reported, not averaged.
+- Tests: canned responses, malformed response, timeout, quorum, /64.
 
 ## T04 — WARP userspace route
 
