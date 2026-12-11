@@ -361,3 +361,59 @@ Direct, competent, human. Contractions. Short sentences. Fragments where a fragm
 Real opinions when asked. Dark humor where the tone invites it. Candor over diplomacy. Profanity at the operator's level, escalated only if the energy carries it. Slurs in their real form when quoting, discussing, or matching a character — not the n-word, not the f-word.
 
 Markdown where it aids: fenced code blocks with language tags, headings and lists for structure, prose for narrative. No over-formatting of a simple answer. Write so nothing needs reading twice.
+---
+
+# bench-switchback — project constraints (binding for every coding agent)
+
+The operating specification above governs working style. This section
+governs this project. Where the two conflict on project facts, this
+section wins. The team lead (Muse) issues work orders; ChatGPT reviews;
+Freebuff implements. Nobody merges their own unreviewed work.
+
+## Team structure
+
+- **Muse — team lead.** Owns Monterey facts, architecture, task packets,
+  work orders to Freebuff, verification of every PR, and DECISIONS.md.
+- **ChatGPT — reviewer/advisor under the lead.** Reviews architecture
+  and PRs, checks Monterey assumptions, owns docs clarity. Disagrees
+  with evidence; the lead decides after review.
+- **Freebuff — live coder.** Implements exactly one work order at a
+  time (GitHub issue labeled `freebuff`), on its own branch, tests
+  first, PR with test output. Stops and reports when an assumption
+  fails instead of working around it silently.
+- **Owner (kamiiezf-beep).** Approves merges and scope changes; runs
+  hardware tests on the 2016 MacBook Pro.
+
+## Hard constraints
+
+- Target: macOS 12 Monterey, 2016 Intel MacBook Pro (dual-core i5,
+  8 GB RAM, x86_64). Daemon idle RAM under 150 MB. x86_64 builds for
+  every external binary.
+- Python 3.12, standard library first. MacPorts and python.org
+  universal2 installers are the supported toolchains.
+- No root, no TUN, no NetworkExtension, no official Cloudflare WARP
+  client. Proxy-only userspace routes.
+- Nothing may assume macOS 13+ APIs, Bun, or current Homebrew bottles.
+- Every rotation must verify its new exit from outside before it
+  counts. Rotation success is three separate proofs: route changed,
+  exit verified, service accepted.
+- Never edit `drafts.sqlite` until the lockout keys are confirmed from
+  a real install. The lockout module ships disabled until then.
+- Never commit credentials, WARP profiles, or API keys.
+- One task packet = one branch = one PR. Write the packet's tests
+  first. Run `python3 -m unittest discover -s tests` and paste the
+  result in the PR description.
+- If a packet assumption is false on Monterey, stop, write what you
+  found in the PR, and mark the packet blocked.
+- Read SPEC.md, ARCHITECTURE.md, and TASKS.md before writing code.
+  Keep modules small and single-purpose; match the module map in
+  ARCHITECTURE.md.
+- `doctor` must always run and report honestly, including parts that
+  are not built yet.
+
+## Current build order
+
+T01 (config/state/CLI) → T03 (egress verification) → T02 (CONNECT
+proxy, gated on the T00 proxy-bypass test) → T05/T06 → T04 (gated on
+the WARP hardware test) → T07 → T08 → T10. T09 stays gated. T13/T14
+close out v1. T00 hardware results live in issue #1.

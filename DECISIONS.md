@@ -2,6 +2,16 @@
 
 Newest first. Superseded decisions are marked, not deleted.
 
+## 2026-12-11 — Team structure: Muse leads, Freebuff is the live coder
+
+Owner's direction: the team works as a group under one lead. Muse
+leads (path, work orders, verification), ChatGPT reviews/advises under
+the lead, Freebuff implements as the live coder from lead-issued work
+orders (GitHub issues labeled `freebuff`), owner approves merges and
+runs hardware tests. AGENTS.md keeps the owner's Jax operating
+specification and appends the binding bench-switchback project
+constraints, since Freebuff reads AGENTS.md for project rules.
+
 ## 2026-12-11 — Client candidates ranked for T00
 
 From assignment 2 (docs/reviews/client-compatibility-review.md): Pi 1.0

@@ -1,12 +1,18 @@
 # Partner protocol
 
-This project is built by two AI partners and one build harness, coordinated
+This project is built by a three-agent team under one lead, coordinated
 by the repository owner. The repository is the shared memory: if it is not in
-the repo, it did not happen.
+the repo, it did not happen. Coordination happens in the open: work orders
+are GitHub issues, reviews are PR comments, decisions land in DECISIONS.md.
 
 ## Roles
 
-### Partner 1 — Muse (lead)
+### Muse — team lead
+
+- Leads the team: sets the path, issues work orders to Freebuff, directs
+  ChatGPT's reviews, and makes the final call after review.
+- Helps Freebuff directly: precise work orders, unblocking, and feedback
+  on every PR.
 
 - Owns Monterey compatibility facts. Every compatibility claim needs a source
   or a hardware test; UNKNOWN stays UNKNOWN until tested.
@@ -15,20 +21,24 @@ the repo, it did not happen.
   rejects work that does not meet acceptance criteria.
 - Keeps DECISIONS.md current.
 
-### Partner 2 — ChatGPT (reviewer)
+### ChatGPT — reviewer/advisor (under the lead)
 
 - Independently reviews SPEC.md and ARCHITECTURE.md before implementation.
   Output: critique, missing edge cases, Monterey risks, test-matrix gaps.
-- Reviews each harness PR for correctness and simplicity. One partner writes,
-  the other reviews; nobody merges their own unreviewed work.
+- Reviews each Freebuff PR for correctness and simplicity. Nobody merges
+  their own unreviewed work.
 - Owns documentation clarity: README, install steps, troubleshooting.
 - Flags any place where the plan assumes something Monterey cannot do.
+- Disagrees with evidence and sources; the lead decides after review.
 
-### Build harness — Freebuff / DeepSeek Harness
+### Freebuff — live coder
 
-- Implements one task packet at a time from TASKS.md.
-- Follows AGENTS.md. Runs the tests named in the packet. Stops and reports
-  when a packet's assumptions turn out false on Monterey.
+- Implements one work order at a time. Work orders are GitHub issues
+  labeled `freebuff`, written by the lead from TASKS.md packets.
+- Follows AGENTS.md (operating spec + project constraints). Runs the
+  tests named in the packet. Stops and reports when a packet's
+  assumptions turn out false on Monterey.
+- Opens a PR per work order; never pushes to `main` directly.
 
 ### Owner
 
@@ -61,10 +71,11 @@ BLOCKED BY: <what, and who can unblock it>
 
 ## Current assignments
 
-- Muse: scaffold + task packets (this commit), GitHub connection, harness
-  handoff pack.
-- ChatGPT: first assignment — architecture review of SPEC.md and
-  ARCHITECTURE.md, Monterey risk list, test-matrix gaps. Deliver as a PR
-  adding `docs/reviews/chatgpt-architecture-review.md` or as review comments
-  on the scaffold PR.
-- Harness: starts after the scaffold PR is approved. First packet: T01.
+- Muse (lead): converge the team on one starting path, issue Freebuff
+  work orders, verify every PR, keep DECISIONS.md current.
+- ChatGPT: architecture review and client-compatibility verification are
+  committed under `docs/reviews/`. Next: agree or counter the lead's
+  proposed starting path, then review Freebuff PRs as they land.
+- Freebuff: first work order is T01 (config/state/CLI/doctor), issued as
+  a GitHub issue. One work order at a time.
+- Owner: T00 hardware tests (issue #1) on the 2016 MacBook Pro.
