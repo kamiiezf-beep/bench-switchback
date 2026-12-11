@@ -395,14 +395,26 @@ Freebuff implements. Nobody merges their own unreviewed work.
   client. Proxy-only userspace routes.
 - Nothing may assume macOS 13+ APIs, Bun, or current Homebrew bottles.
 - Every rotation must verify its new exit from outside before it
-  counts. Rotation success is three separate proofs: route changed,
-  exit verified, service accepted.
+  counts: IP, country, and ASN. Rotation success is three separate
+  proofs: route changed, exit verified, service accepted. Never report
+  a rotation that was not verified.
 - Never edit `drafts.sqlite` until the lockout keys are confirmed from
-  a real install. The lockout module ships disabled until then.
-- Never commit credentials, WARP profiles, or API keys.
+  a real install. The lockout module ships disabled until then. Tests
+  never write the production drafts file.
+- Never commit credentials, WARP profiles, Tor data directories, or
+  API keys. `.gitignore` covers them; keep it that way.
 - One task packet = one branch = one PR. Write the packet's tests
-  first. Run `python3 -m unittest discover -s tests` and paste the
-  result in the PR description.
+  first; tests use unittest with no network and no real Tor or WARP.
+  Run `python3 -m unittest discover -s tests` and paste the result in
+  the PR description.
+- Log lines are timestamped, one event per line, no ANSI colors when
+  output is not a TTY. Every user-facing message says what happened
+  and what to do next.
+- Definition of done per packet: tests pass and are shown; each
+  acceptance criterion is checked off with evidence (command output
+  or test name); no files outside the packet's scope were touched;
+  the summary states what changed, what was verified, and what
+  remains unknown.
 - If a packet assumption is false on Monterey, stop, write what you
   found in the PR, and mark the packet blocked.
 - Read SPEC.md, ARCHITECTURE.md, and TASKS.md before writing code.
@@ -416,4 +428,5 @@ Freebuff implements. Nobody merges their own unreviewed work.
 T01 (config/state/CLI) → T03 (egress verification) → T02 (CONNECT
 proxy, gated on the T00 proxy-bypass test) → T05/T06 → T04 (gated on
 the WARP hardware test) → T07 → T08 → T10. T09 stays gated. T13/T14
-close out v1. T00 hardware results live in issue #1.
+close out v1. T15 adds the browser lane (per-target routing for
+browser-based cloud AIs). T00 hardware results live in issue #1.

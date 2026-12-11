@@ -138,6 +138,29 @@ from outside (egress check), never on the route's own say-so.
 6. Nothing in the default path needs root, a TUN device, or the official
    WARP client.
 
+### 8. Browser lane (per-target routing)
+
+The same proxy core serves browser-based cloud AIs (for example Grok,
+Gab AI, Venice AI, Uncensored.chat) and web builders, not only coding
+clients. Browsers already speak HTTP CONNECT and SOCKS5, so this lane
+needs routing rules, not a new engine:
+
+- Per-target rules map a host or host pattern to a route (WARP, Tor,
+  pool, or direct). Rules live in config; unknown targets follow the
+  configured default, which is fail-closed unless the owner sets
+  otherwise.
+- A SOCKS5 listener sits beside the CONNECT listener for browsers and
+  tools that prefer SOCKS5 (Firefox supports per-profile SOCKS5 with
+  remote DNS natively; Chromium-family browsers use a PAC file or a
+  proxy extension pointed at the local listener).
+- Rotation for a browser target verifies IP, country, and ASN from
+  outside, same as the coding-client path. There is no resume step
+  for browsers; the guard rotates on owner command or on a detected
+  limit response pattern for that target.
+- A browser extension or userscript is a later convenience layer for
+  one-click rotation and per-tab routing; v1 ships the listeners,
+  rules, and setup docs.
+
 ## Open questions
 
 - Which client runs on Monterey in practice (older OpenCode, pi Node lane,

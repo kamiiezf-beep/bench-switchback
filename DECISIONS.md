@@ -2,6 +2,21 @@
 
 Newest first. Superseded decisions are marked, not deleted.
 
+## 2026-12-11 — Browser lane adopted from the owner's project notes
+
+The owner's Google Doc ("Projects") defines bench-switchback also as a
+browser tool for cloud AIs and web builders (Grok, Gab AI, Venice AI,
+Uncensored.chat), with per-target routing over WARP profiles plus Tor.
+Adopted as SPEC section 8 and packet T15: the client-agnostic proxy
+core serves browsers via CONNECT/SOCKS5 listeners and per-target
+rules; a browser extension/userscript is a later convenience layer.
+The owner's notes also added binding rules now in AGENTS.md: verify
+IP/country/ASN, tests never write the production drafts file, tests
+run with no network and no real Tor/WARP, timestamped single-line
+logs, and evidence-backed definition of done. The notes say "MacBook
+Pro 2014"; the confirmed target from the owner's About This Mac
+screenshot is the 2016 model, which stays the target of record.
+
 ## 2026-12-11 — Team structure: Muse leads, Freebuff is the live coder
 
 Owner's direction: the team works as a group under one lead. Muse

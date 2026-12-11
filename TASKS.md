@@ -122,6 +122,20 @@ on Monterey.
 - Accept: budgets in SPEC.md hold with the client, browser, Tor, and
   wireproxy all running.
 
+## T15 — Browser lane: per-target routing
+
+- Scope: `routing.py` per-target rules (host/pattern → route) in config,
+  a SOCKS5 listener beside the CONNECT proxy, a PAC file generator for
+  Chromium-family browsers, and setup docs for Firefox (native SOCKS5
+  profile) and Chromium (PAC/extension). Rotation verifies IP,
+  country, and ASN. No resume step for browser targets.
+- Accept: a browser pointed at the local listener reaches a test target
+  through the configured route; changing the rule changes the verified
+  exit; unknown targets follow the fail-closed default.
+- Tests: rule matching (exact, suffix, wildcard), default-route
+  behavior, SOCKS5 handshake against a local test server, PAC output
+  snapshot. No network in tests.
+
 ## T12 — GUI shell (later, optional)
 
 - Scope: pywebview Cocoa shell over the CLI status API. No pythonnet.
