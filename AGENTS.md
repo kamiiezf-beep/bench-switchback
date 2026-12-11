@@ -421,7 +421,14 @@ Freebuff implements. Nobody merges their own unreviewed work.
   Keep modules small and single-purpose; match the module map in
   ARCHITECTURE.md.
 - `doctor` must always run and report honestly, including parts that
-  are not built yet.
+  are not built yet. Checks that cannot run yet report UNKNOWN,
+  never pass.
+- Dependency rules: T01 implements no network routes. T02 does not
+  own session recovery. T03 does not mutate state independently.
+  Only the state machine commits transitions. T00 hardware results
+  are recorded with raw output. Every compatibility claim carries a
+  version and evidence. Never silently bypass the configured proxy.
+  No GUI in v1.
 
 ## Current build order
 

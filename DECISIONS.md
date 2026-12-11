@@ -2,6 +2,18 @@
 
 Newest first. Superseded decisions are marked, not deleted.
 
+## 2026-12-11 — Consensus starting path; pi-bansos is not route authority
+
+Lead and reviewer converged (docs/reviews/consensus-starting-path.md):
+Freebuff builds T01 now (with the state-machine ownership contract
+and honest UNKNOWN doctor checks), owner+Muse run T00a, then T03 →
+T02 → T00b. ChatGPT countered the lead's lean pi-bansos option and
+the lead accepts: pi-bansos's KiloCode fallback changes the upstream
+provider and its rotation lifecycle would compete with our single
+state machine, so bench-switchback owns routes itself and T04 stays.
+T00 splits into T00a (launch compatibility) and T00b (proxy
+enforcement after T02) to remove a circular dependency.
+
 ## 2026-12-11 — Browser lane adopted from the owner's project notes
 
 The owner's Google Doc ("Projects") defines bench-switchback also as a

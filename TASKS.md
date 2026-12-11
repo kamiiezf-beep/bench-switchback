@@ -5,12 +5,17 @@ earlier ones merged. Each packet lists scope, acceptance criteria, and the
 tests that must exist. The harness stops and reports if an assumption fails
 on Monterey.
 
-## T00 — Target-machine compatibility spike (gates T02 and T04)
+## T00 — Target-machine compatibility spike (split into T00a and T00b)
 
-- Scope: run docs/test-plan.md Tests 1–5 on the 2016 MacBook Pro. Prove
-  the exact client (OpenCode build, pi Node lane, or Aider), Python,
-  `wgcf`, `wireproxy`, and Tor on Monterey 12.7.6 x86_64, including the
-  proxy-bypass test (client must fail with the proxy stopped).
+- **T00a (gates route-specific work):** run docs/test-plan.md Tests 1–5
+  on the 2016 MacBook Pro. Prove the runtime and client launch:
+  Node 22.19.x pinned, Pi launches, Aider control, amstel8 legacy
+  build, Python, `wgcf`, `wireproxy`, and Tor on Monterey 12.7.6
+  x86_64. Record raw output in issue #1.
+- **T00b (gates client integration acceptance; runs after T02):** the
+  proxy-enforcement tests — real client traffic reaches
+  127.0.0.1:41987, and the client fails when the proxy stops. No
+  direct fallback under any failure.
 - Accept: results recorded in docs/test-plan.md with versions; a client
   is named as verified, or the project pivots to a generic egress guard
   for a verified client.
