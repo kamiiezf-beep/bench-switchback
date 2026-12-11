@@ -1,5 +1,6 @@
 import contextlib
 import io
+import re
 import unittest
 from pathlib import Path
 
@@ -17,11 +18,14 @@ class SmokeTest(unittest.TestCase):
             code = cli.doctor()
         lines = output.getvalue().strip().splitlines()
         self.assertIn(code, (0, 1))
-        check_lines = lines[:-1]
+        summary = [line for line in lines if re.match(r"^\d+ checks: ", line)]
+        self.assertEqual(len(summary), 1)
+        self.assertRegex(summary[0], r"^\d+ checks: \d+ passed, \d+ failed, \d+ unknown$")
+        check_lines = lines[: lines.index(summary[0])]
         self.assertTrue(check_lines)
         for line in check_lines:
             self.assertRegex(line, r"^(PASS|FAIL|UNKNOWN) [^:]+: .+$")
-        self.assertRegex(lines[-1], r"^\d+ checks: \d+ passed, \d+ failed, \d+ unknown$")
+        self.assertRegex(lines[-1], r"^exit (0|1): ")
 
     def test_unknown_command_fails(self):
         with contextlib.redirect_stderr(io.StringIO()):

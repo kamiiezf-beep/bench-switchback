@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,6 +36,7 @@ def good_environment(**overrides) -> Environment:
             "wireproxy": "/usr/local/bin/wireproxy",
             "tor": "/usr/local/bin/tor",
         },
+        binaries_runnable={"wgcf": True, "wireproxy": True, "tor": True},
         proxy_port_free=True,
         tor_control_reachable=True,
         client_log=Path("/tmp/opencode.log"),
@@ -72,6 +74,26 @@ class DoctorChecksTest(unittest.TestCase):
         self.assertEqual([result.name for result in failed], ["wgcf"])
         self.assertEqual(failed[0].detail, "not found on PATH")
 
+    def test_binary_found_but_not_executable_fails(self):
+        results = run_checks(
+            good_environment(binaries_runnable={"wgcf": False, "wireproxy": True, "tor": True})
+        )
+        by_name = {result.name: result for result in results}
+        self.assertEqual(by_name["wgcf"].status, FAIL)
+        self.assertIn("found but not executable", by_name["wgcf"].detail)
+
+    def test_tor_check_claims_only_a_tcp_listener(self):
+        results = run_checks(good_environment())
+        by_name = {result.name: result for result in results}
+        tor = by_name["tor control listener"]
+        self.assertEqual(tor.status, PASS)
+        self.assertIn("control protocol not verified", tor.detail)
+
+    def test_proxy_port_check_names_the_bind_test(self):
+        results = run_checks(good_environment(proxy_port_free=False))
+        by_name = {result.name: result for result in results}
+        self.assertIn("bind failed", by_name["proxy port"].detail)
+
     def test_kill_switch_engaged_fails(self):
         results = run_checks(good_environment(kill_switch_engaged=True))
         failed = [result for result in results if result.status == FAIL]
@@ -107,6 +129,8 @@ class DoctorChecksTest(unittest.TestCase):
                 code = cli.doctor()
         self.assertEqual(code, 0)
         self.assertIn("16 checks: 14 passed, 0 failed, 2 unknown", output.getvalue())
+        self.assertIn("exit 0 means no FAIL", output.getvalue())
+        self.assertIn("not verification", output.getvalue())
 
     def test_doctor_exit_one_on_failure(self):
         env = good_environment(kill_switch_engaged=True)
@@ -116,6 +140,23 @@ class DoctorChecksTest(unittest.TestCase):
                 code = cli.doctor()
         self.assertEqual(code, 1)
         self.assertIn("FAIL kill switch:", output.getvalue())
+        self.assertIn("exit 1: one or more checks FAILED", output.getvalue())
+
+
+class ProbeTest(unittest.TestCase):
+    def test_ipv6_loopback_uses_an_inet6_socket(self):
+        from bench_switchback import doctor
+
+        fake = mock.Mock()
+        with mock.patch("bench_switchback.doctor.socket.socket", return_value=fake) as ctor:
+            self.assertTrue(doctor._port_free("::1", 41987))
+        ctor.assert_called_once_with(socket.AF_INET6, socket.SOCK_STREAM)
+
+    def test_probe_reports_failure_when_no_socket_can_be_made(self):
+        from bench_switchback import doctor
+
+        with mock.patch("bench_switchback.doctor.socket.socket", side_effect=OSError("no ipv6")):
+            self.assertFalse(doctor._port_free("::1", 41987))
 
 
 class StatusTest(unittest.TestCase):

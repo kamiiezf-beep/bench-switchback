@@ -2,11 +2,18 @@
 
 A check that cannot run yet reports UNKNOWN. It never reports PASS, because a
 doctor that says PASS without looking is worse than no doctor. FAIL means the
-check ran and the machine is not ready.
+check ran and the machine is not ready. Each check names exactly what it
+proved: a binary on PATH is reported as found, not as working; the Tor control
+port is reported as a TCP listener, not as a working control protocol.
+
+`probe_environment` has two side effects: it creates the app state directory to
+test writability (the daemon creates it anyway), and it binds and connects
+loopback sockets only. It sends no traffic and changes no state.
 """
 
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 import socket
@@ -32,6 +39,7 @@ class Environment:
     state_writable: bool
     state_issues: tuple[str, ...]
     binaries: Mapping[str, str | None]
+    binaries_runnable: Mapping[str, bool]
     proxy_port_free: bool
     tor_control_reachable: bool
     client_log: Path
@@ -119,15 +127,20 @@ def run_checks(env: Environment) -> tuple[CheckResult, ...]:
 
     for name in ("wgcf", "wireproxy", "tor"):
         path = env.binaries.get(name)
-        results.append(CheckResult(name, PASS if path else FAIL, path or "not found on PATH"))
+        if not path:
+            results.append(CheckResult(name, FAIL, "not found on PATH"))
+        elif not env.binaries_runnable.get(name, False):
+            results.append(CheckResult(name, FAIL, f"{path} (found but not executable)"))
+        else:
+            results.append(CheckResult(name, PASS, f"{path} (executable)"))
 
     results.append(
         CheckResult(
-            "tor control",
+            "tor control listener",
             PASS if env.tor_control_reachable else FAIL,
-            "reachable"
+            "TCP reachable; control protocol not verified"
             if env.tor_control_reachable
-            else "no listener on the configured control port",
+            else "no TCP listener on the configured control port",
         )
     )
 
@@ -135,7 +148,7 @@ def run_checks(env: Environment) -> tuple[CheckResult, ...]:
         CheckResult(
             "proxy port",
             PASS if env.proxy_port_free else FAIL,
-            "free" if env.proxy_port_free else "already in use",
+            "bind test passed" if env.proxy_port_free else "bind failed: port already in use",
         )
     )
 
@@ -151,7 +164,9 @@ def run_checks(env: Environment) -> tuple[CheckResult, ...]:
         CheckResult(
             "client log",
             PASS if env.client_log_exists else FAIL,
-            str(env.client_log) if env.client_log_exists else f"missing: {env.client_log}",
+            f"{env.client_log} (exists; content not parsed)"
+            if env.client_log_exists
+            else f"missing: {env.client_log}",
         )
     )
 
@@ -189,8 +204,16 @@ def run_checks(env: Environment) -> tuple[CheckResult, ...]:
     return tuple(results)
 
 
+def _family(host: str) -> int:
+    return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
 def _port_free(host: str, port: int) -> bool:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock = socket.socket(_family(host), socket.SOCK_STREAM)
+    except OSError:
+        # No IPv6 on this machine, or no socket at all: the bind test did not pass.
+        return False
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind((host, port))
@@ -226,6 +249,12 @@ def probe_environment(config_path: Path | None = None) -> Environment:
     loaded = StateStore(home / "state.json").load(preserve_corrupt=False)
     log_path = Path(cfg.guard.log_path).expanduser()
     kill_switch = Path(cfg.resume.kill_switch).expanduser()
+    binaries: dict[str, str | None] = {}
+    runnable: dict[str, bool] = {}
+    for name in ("wgcf", "wireproxy", "tor"):
+        path = shutil.which(name)
+        binaries[name] = path
+        runnable[name] = bool(path) and os.access(path, os.X_OK) and Path(path).is_file()
     return Environment(
         macos_version=platform.mac_ver()[0],
         architecture=platform.machine(),
@@ -233,7 +262,8 @@ def probe_environment(config_path: Path | None = None) -> Environment:
         config_issues=tuple(config_issues),
         state_writable=_writable(home),
         state_issues=loaded.issues,
-        binaries={name: shutil.which(name) for name in ("wgcf", "wireproxy", "tor")},
+        binaries=binaries,
+        binaries_runnable=runnable,
         proxy_port_free=_port_free(cfg.proxy.host, cfg.proxy.port),
         tor_control_reachable=_reachable(cfg.proxy.host, cfg.tor.control_port),
         client_log=log_path,

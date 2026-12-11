@@ -125,7 +125,7 @@ class RejectionTest(unittest.TestCase):
 class PoolTest(unittest.TestCase):
     def test_nodes_parse(self):
         config, issues = parse_config(
-            {"pool": {"nodes": ["socks5://127.0.0.1:1080", "http://user@10.0.0.2:8080"]}}
+            {"pool": {"nodes": ["socks5://127.0.0.1:1080", "http://10.0.0.2:8080"]}}
         )
         self.assertEqual(issues, [])
         self.assertEqual(len(config.pool.nodes), 2)
@@ -137,6 +137,43 @@ class PoolTest(unittest.TestCase):
     def test_node_needs_port(self):
         _, issues = parse_config({"pool": {"nodes": ["socks5://127.0.0.1"]}})
         self.assertTrue(any("needs a host and a port" in issue for issue in issues))
+
+    def test_node_with_credentials_rejected(self):
+        for node in (
+            "socks5://user:pass@127.0.0.1:1080",
+            "socks5://user@127.0.0.1:1080",
+            "https://:pass@127.0.0.1:8080",
+        ):
+            with self.subTest(node=node):
+                _, issues = parse_config({"pool": {"nodes": [node]}})
+                self.assertTrue(any("must not carry a username or password" in i for i in issues))
+
+    def test_malformed_node_returns_issues_never_raises(self):
+        for node in (
+            "socks5://[::1:1080",
+            "socks5://[::1]extra:1080",
+            "socks5://127.0.0.1:99999",
+            "socks5://127.0.0.1:notaport",
+            "socks5://127.0.0.1:1080/some/path",
+            "socks5://127.0.0.1:1080?x=1",
+            "socks5://127.0.0.1:1080#frag",
+            "://",
+        ):
+            with self.subTest(node=node):
+                config, issues = parse_config({"pool": {"nodes": [node]}})
+                self.assertIsNone(config)
+                self.assertTrue(issues)
+
+    def test_pool_route_without_nodes_rejected(self):
+        _, issues = parse_config({"route": {"name": "pool"}})
+        self.assertTrue(any("pool.nodes is empty" in issue for issue in issues))
+
+    def test_pool_route_with_nodes_accepted(self):
+        config, issues = parse_config(
+            {"route": {"name": "pool"}, "pool": {"nodes": ["socks5://127.0.0.1:1080"]}}
+        )
+        self.assertEqual(issues, [])
+        self.assertEqual(config.route.name, "pool")
 
 
 class GuardPatternTest(unittest.TestCase):

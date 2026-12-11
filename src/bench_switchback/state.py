@@ -1,21 +1,32 @@
 """Persisted ledger and the one owner of lifecycle transitions.
 
 Contract: this module defines the versioned state schema and the only legal
-transition vocabulary. No other module writes state directly; guard, proxy,
-routes and resume ask for a transition through `State.transition` and persist
-through `StateStore.save`. Reading is open to everyone.
+transition vocabulary. No other module writes state directly. Phase, send,
+stall, rotation and session-park changes are produced by the methods below and
+persisted with `StateStore.commit`, which refuses a phase the transition table
+does not allow from the phase on disk. Reading is open to everyone.
 
 Writes are atomic (temp file, fsync, rename, directory fsync). A leftover temp
 file is never read, so an interrupted write leaves the previous state intact.
-A corrupt, incomplete or wrong-version ledger is set aside and reported as a
-parked state. A restart of a readable ledger lands parked with the exit
-cleared, because the old egress is no longer proven. Budget counters survive:
-a crash must not refund an allowance.
+A corrupt, incomplete or wrong-version ledger is set aside under a name that is
+never reused and is reported as a parked state. A restart of a readable ledger
+lands parked with the exit cleared, because the old egress is no longer proven.
+
+Budget counters survive a restart: a crash must not refund an allowance. A
+forward clock jump past the hour does not refund it either; the window restarts
+at the new time and the spent count is kept, so at most the next hour is lost.
+The session table never evicts a tracked chat. At the cap, tracking a new chat
+fails instead of dropping an old budget record.
+
+A directory fsync failure raises OSError after the rename. The new ledger is in
+place at that point, but its survival of a power loss is not proven; callers
+must treat durability as unknown rather than retry blindly.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -25,6 +36,9 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 HOUR_S = 3600.0
+# A rollover later than this past the hour is treated as a clock jump, not as
+# ordinary elapsed time, so a jump cannot refund the hourly allowance.
+CLOCK_JUMP_SLACK_S = 300.0
 MAX_ROTATIONS = 200
 MAX_SESSIONS = 500
 
@@ -48,9 +62,19 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "verifying_exit": frozenset({"verifying_service", "rotating", "parked", "failed"}),
     "verifying_service": frozenset({"resuming", "rotating", "parked", "failed"}),
     "resuming": frozenset({"idle", "parked", "failed"}),
-    "parked": frozenset({"checking_route", "idle", "failed"}),
+    "parked": frozenset({"checking_route", "failed"}),
     "failed": frozenset({"parked"}),
 }
+
+REQUIRED_FIELDS = (
+    "version",
+    "phase",
+    "hour_started",
+    "hour_sends",
+    "sessions",
+    "rotations",
+    "updated_at",
+)
 
 
 class StateError(ValueError):
@@ -79,26 +103,31 @@ class Session:
     last_send: float | None = None
 
 
-def _number(raw: dict[str, Any], key: str) -> float:
+def _number(raw: dict[str, Any], key: str, minimum: float = 0.0) -> float:
     value = raw.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise StateError(f"{key}: expected a number, got {type(value).__name__}")
-    return float(value)
+    number = float(value)
+    if not math.isfinite(number):
+        raise StateError(f"{key}: must be a finite number, got {value!r}")
+    if number < minimum:
+        raise StateError(f"{key}: must be >= {minimum}, got {number}")
+    return number
 
 
 def _optional_number(raw: dict[str, Any], key: str) -> float | None:
     value = raw.get(key)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise StateError(f"{key}: expected a number or null")
-    return float(value)
+    return _number(raw, key)
 
 
 def _count(raw: dict[str, Any], key: str) -> int:
     value = raw.get(key)
     if isinstance(value, bool) or not isinstance(value, int):
         raise StateError(f"{key}: expected an integer, got {type(value).__name__}")
+    if value < 0:
+        raise StateError(f"{key}: must be >= 0, got {value}")
     return value
 
 
@@ -123,11 +152,21 @@ class State:
     updated_at: float = 0.0
 
     def tick(self, now: float) -> State:
-        """Roll the hourly window. A backwards clock keeps the old window,
-        so a clock jump cannot refund a spent allowance."""
-        if self.hour_started <= 0.0 or now - self.hour_started >= HOUR_S:
+        """Roll the hourly window without ever refunding a spent allowance.
+
+        A backwards clock keeps the old window. A rollover within the slack
+        after the hour resets the count: normal time passed. A larger jump
+        cannot prove that an allowance was earned, so the window restarts at
+        `now` with the spent count kept. That bounds the loss to one hour.
+        """
+        if self.hour_started <= 0.0:
             return replace(self, hour_started=now, hour_sends=0, updated_at=now)
-        return self
+        elapsed = now - self.hour_started
+        if elapsed < HOUR_S:
+            return self
+        if elapsed > HOUR_S + CLOCK_JUMP_SLACK_S:
+            return replace(self, hour_started=now, updated_at=now)
+        return replace(self, hour_started=now, hour_sends=0, updated_at=now)
 
     def can_send(self, chat: str, session_budget: int, hourly_budget: int) -> str | None:
         """Return the refusal reason, or None when a send is allowed."""
@@ -142,23 +181,27 @@ class State:
             return f"session budget spent ({session.sends}/{session_budget})"
         return None
 
+    def _writable_sessions(self, chat: str) -> dict[str, Session]:
+        """Copy the table, or refuse to drop a budget record at the cap."""
+        if chat not in self.sessions and len(self.sessions) >= MAX_SESSIONS:
+            raise StateError(
+                f"session table full ({MAX_SESSIONS}): refusing to track {chat!r}; "
+                "an eviction would refund a session budget"
+            )
+        return dict(self.sessions)
+
     def spend(self, chat: str, now: float) -> State:
-        session = self.sessions.get(chat, Session())
-        sessions = dict(self.sessions)
+        sessions = self._writable_sessions(chat)
+        session = sessions.get(chat, Session())
         sessions[chat] = replace(session, sends=session.sends + 1, last_send=now)
-        return replace(
-            self,
-            hour_sends=self.hour_sends + 1,
-            sessions=_trim_sessions(sessions),
-            updated_at=now,
-        )
+        return replace(self, hour_sends=self.hour_sends + 1, sessions=sessions, updated_at=now)
 
     def stall(self, chat: str, now: float, limit: int) -> State:
         """Record a no-answer idle. At the limit, the session parks."""
-        session = self.sessions.get(chat, Session())
+        sessions = self._writable_sessions(chat)
+        session = sessions.get(chat, Session())
         stalls = session.stalls + 1
         parked = stalls >= limit
-        sessions = dict(self.sessions)
         sessions[chat] = replace(
             session,
             stalls=stalls,
@@ -167,17 +210,21 @@ class State:
             if parked
             else session.parked_reason,
         )
-        return replace(self, sessions=_trim_sessions(sessions), updated_at=now)
+        return replace(self, sessions=sessions, updated_at=now)
 
     def park_session(self, chat: str, reason: str, now: float) -> State:
-        session = self.sessions.get(chat, Session())
-        sessions = dict(self.sessions)
+        sessions = self._writable_sessions(chat)
+        session = sessions.get(chat, Session())
         sessions[chat] = replace(session, parked=True, parked_reason=reason)
-        return replace(self, sessions=_trim_sessions(sessions), updated_at=now)
+        return replace(self, sessions=sessions, updated_at=now)
 
     def transition(self, phase: str, now: float, note: str | None = None) -> State:
         if phase not in PHASES:
             raise IllegalTransition(f"unknown phase: {phase!r}")
+        if self.phase not in TRANSITIONS:
+            # A hand-built State can carry a phase the table does not know.
+            # Report that as an illegal transition, not a KeyError.
+            raise IllegalTransition(f"unknown current phase: {self.phase!r}")
         if phase not in TRANSITIONS[self.phase]:
             raise IllegalTransition(f"{self.phase} -> {phase} is not a legal transition")
         return replace(self, phase=phase, note=note, updated_at=now)
@@ -241,16 +288,19 @@ class State:
     def from_dict(cls, raw: Any) -> State:
         if not isinstance(raw, dict):
             raise StateError("state root must be an object")
-        version = raw.get("version")
-        if version != SCHEMA_VERSION:
+        missing = [key for key in REQUIRED_FIELDS if key not in raw]
+        if missing:
+            raise StateError(f"incomplete ledger: missing {', '.join(missing)}")
+        version = raw["version"]
+        if type(version) is not int or version != SCHEMA_VERSION:
             raise StateError(f"unsupported state version: {version!r}")
-        phase = raw.get("phase")
+        phase = raw["phase"]
         if not isinstance(phase, str) or phase not in PHASES:
             raise StateError(f"phase: expected one of {', '.join(PHASES)}")
         route = _optional_text(raw, "route")
         exit_ip = _optional_text(raw, "exit_ip")
 
-        sessions_raw = raw.get("sessions", {})
+        sessions_raw = raw["sessions"]
         if not isinstance(sessions_raw, dict):
             raise StateError("sessions: expected an object")
         sessions: dict[str, Session] = {}
@@ -260,6 +310,9 @@ class State:
             parked = item.get("parked", False)
             if type(parked) is not bool:
                 raise StateError(f"sessions.{chat}.parked: expected bool")
+            for required in ("sends", "stalls"):
+                if required not in item:
+                    raise StateError(f"sessions.{chat}: missing {required}")
             sessions[chat] = Session(
                 sends=_count(item, "sends"),
                 stalls=_count(item, "stalls"),
@@ -267,8 +320,13 @@ class State:
                 parked_reason=_optional_text(item, "parked_reason"),
                 last_send=_optional_number(item, "last_send"),
             )
+        if len(sessions) > MAX_SESSIONS:
+            raise StateError(
+                f"sessions: {len(sessions)} entries exceed the {MAX_SESSIONS} cap; "
+                "refusing to drop budget records"
+            )
 
-        rotations_raw = raw.get("rotations", [])
+        rotations_raw = raw["rotations"]
         if not isinstance(rotations_raw, list):
             raise StateError("rotations: expected a list")
         rotations: list[Rotation] = []
@@ -299,18 +357,11 @@ class State:
             verified_at=_optional_number(raw, "verified_at"),
             hour_started=_number(raw, "hour_started"),
             hour_sends=_count(raw, "hour_sends"),
-            sessions=_trim_sessions(sessions),
+            sessions=sessions,
             rotations=tuple(rotations),
             note=_optional_text(raw, "note"),
             updated_at=_number(raw, "updated_at"),
         )
-
-
-def _trim_sessions(sessions: dict[str, Session]) -> dict[str, Session]:
-    if len(sessions) <= MAX_SESSIONS:
-        return sessions
-    newest = sorted(sessions.items(), key=lambda item: item[1].last_send or 0.0, reverse=True)
-    return dict(newest[:MAX_SESSIONS])
 
 
 @dataclass(frozen=True)
@@ -348,8 +399,48 @@ class StateStore:
         if loaded.fresh or loaded.issues or loaded.state.phase == "parked":
             return loaded
         state = loaded.state.recover(time.time())
-        self.save(state)
+        self._write(state)
         return LoadResult(state, (), False)
+
+    def commit(self, state: State) -> None:
+        """Persist a state this module produced, and only along the graph.
+
+        There is no public write of an arbitrary State. A phase change must be
+        legal from the phase on disk, and a corrupt or unreadable ledger is
+        never overwritten.
+        """
+        if state.phase not in PHASES:
+            raise IllegalTransition(f"unknown phase: {state.phase!r}")
+        current = self.load(preserve_corrupt=False)
+        if current.issues:
+            raise StateError(
+                "refusing to write over a corrupt ledger: " + "; ".join(current.issues)
+            )
+        previous = current.state.phase
+        if previous not in TRANSITIONS:
+            raise IllegalTransition(f"unknown current phase: {previous!r}")
+        if state.phase != previous and state.phase not in TRANSITIONS[previous]:
+            raise IllegalTransition(f"{previous} -> {state.phase} is not a legal transition")
+        if current.fresh and state.phase not in ("idle", "parked"):
+            raise IllegalTransition(f"first write must be idle or parked, not {state.phase!r}")
+        self._check_no_refund(current.state, state)
+        self._write(state)
+
+    @staticmethod
+    def _check_no_refund(previous: State, new: State) -> None:
+        """A write may not give a spent allowance back.
+
+        The operations above only add to counters. Refusing decreases keeps a
+        hand-built State from laundering a budget through `commit`.
+        """
+        if new.hour_started == previous.hour_started and new.hour_sends < previous.hour_sends:
+            raise StateError("hour_sends cannot go down inside the same window")
+        for chat, old in previous.sessions.items():
+            session = new.sessions.get(chat)
+            if session is None:
+                raise StateError(f"sessions.{chat}: a tracked budget record cannot be dropped")
+            if session.sends < old.sends or session.stalls < old.stalls:
+                raise StateError(f"sessions.{chat}: counters cannot go down")
 
     def _failed(self, reason: str, preserve_corrupt: bool) -> LoadResult:
         issues = [reason]
@@ -365,18 +456,35 @@ class StateStore:
         )
 
     def _set_aside(self) -> Path | None:
-        # Overwriting a ledger we could not parse would destroy the only
-        # evidence of what happened before the crash.
-        target = self.path.with_name(self.path.name + ".corrupt")
-        if target.exists():
-            target = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
-        try:
-            os.replace(self.path, target)
-        except OSError:
-            return None
-        return target
+        """Move the unreadable ledger to a name no other move can reuse.
 
-    def save(self, state: State) -> None:
+        The name is reserved with O_EXCL first, so two corruptions in the same
+        second cannot overwrite each other's evidence.
+        """
+        counter = 0
+        while True:
+            suffix = ".corrupt" if counter == 0 else f".corrupt.{counter}"
+            target = self.path.with_name(self.path.name + suffix)
+            try:
+                fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                counter += 1
+                continue
+            except OSError:
+                return None
+            os.close(fd)
+            try:
+                os.replace(self.path, target)
+            except OSError:
+                try:
+                    target.unlink()
+                except OSError:
+                    # The empty reservation is ours; leaving it is harmless.
+                    pass
+                return None
+            return target
+
+    def _write(self, state: State) -> None:
         parent = self.path.parent
         parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=".state-", suffix=".tmp")

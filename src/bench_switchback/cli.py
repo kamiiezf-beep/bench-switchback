@@ -27,6 +27,10 @@ def doctor(config_path: Path | None = None) -> int:
     failed = sum(1 for result in results if result.status == FAIL)
     unknown = sum(1 for result in results if result.status == UNKNOWN)
     print(f"{len(results)} checks: {passed} passed, {failed} failed, {unknown} unknown")
+    if failed:
+        print("exit 1: one or more checks FAILED")
+    else:
+        print(f"exit 0 means no FAIL; {unknown} unknown check(s) are not verification")
     return 0 if failed == 0 else 1
 
 

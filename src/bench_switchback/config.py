@@ -172,13 +172,17 @@ def _nodes(value: list[Any]) -> str | None:
     for node in value:
         if not isinstance(node, str):
             return "every node must be a string"
-        parts = urlsplit(node)
+        try:
+            parts = urlsplit(node)
+            port = parts.port
+        except ValueError as exc:
+            return f"node {node!r}: invalid URL ({exc})"
         if parts.scheme not in POOL_SCHEMES:
             return f"node {node!r}: scheme must be one of {', '.join(POOL_SCHEMES)}"
-        try:
-            port = parts.port
-        except ValueError:
-            return f"node {node!r}: invalid port"
+        if parts.username is not None or parts.password is not None:
+            return f"node {node!r}: must not carry a username or password; keep credentials out of the config"
+        if parts.path not in ("", "/") or parts.query or parts.fragment:
+            return f"node {node!r}: must be scheme://host:port with no path, query or fragment"
         if not parts.hostname or port is None:
             return f"node {node!r}: needs a host and a port"
         if not 0 < port <= 65535:
@@ -311,6 +315,10 @@ def parse_config(raw: dict[str, Any]) -> tuple[Config | None, list[str]]:
             issues.append(f"{name}: expected a table")
             continue
         sections[name] = _check_section(name, section, spec, issues)
+    if not issues and sections["route"]["name"] == "pool" and not sections["pool"]["nodes"]:
+        issues.append(
+            "route.name: 'pool' selected but pool.nodes is empty; add a node or choose another route"
+        )
     if issues:
         return None, issues
     config = Config(
