@@ -136,10 +136,15 @@ on Monterey.
   country, and ASN. No resume step for browser targets.
 - Accept: a browser pointed at the local listener reaches a test target
   through the configured route; changing the rule changes the verified
-  exit; unknown targets follow the fail-closed default.
-- Tests: rule matching (exact, suffix, wildcard), default-route
-  behavior, SOCKS5 handshake against a local test server, PAC output
-  snapshot. No network in tests.
+  exit; unknown targets are blocked in strict mode; SOCKS5 remote DNS
+  explicitly enabled and verified; WebRTC/STUN leakage documented and
+  tested; generated PAC contains no unintended DIRECT; dedicated
+  profile + launcher tested; rotation does not migrate existing
+  connections.
+- Tests: rule matching (exact, suffix, wildcard, IDN, ports, trailing
+  dots, overlapping rules, ambiguous-match failure), strict-mode
+  rejection cases, SOCKS5 handshake against a local test server, PAC
+  output snapshot asserting no DIRECT fallback. No network in tests.
 
 ## T12 — GUI shell (later, optional)
 
