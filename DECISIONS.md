@@ -12,7 +12,11 @@ window may not move backwards, a move inside the hour is refused, a
 move within `CLOCK_JUMP_SLACK_S` (300 s) past the hour resets, and a
 larger jump restarts the window with the spent count kept. A parked
 session cannot be un-parked by `commit`; recovery will land with the
-session-recovery packet. `StateStore` is documented as single-writer,
+session-recovery packet. An uninitialized window (`hour_started = 0`)
+starts at the supplied time and keeps any recorded sends, so
+initializing it cannot refund a budget; the first send now sets
+`hour_started` itself. `commit` also enforces the session cap on
+hand-built states. `StateStore` is documented as single-writer,
 with T10 enforcing one daemon instance. The 500-session cap never
 evicts: at the cap a new chat is refused, so operators must retire a
 record before another chat can be tracked.

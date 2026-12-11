@@ -165,15 +165,17 @@ class State:
     def window_at(self, now: float) -> tuple[float, int]:
         """Return `(hour_started, hour_sends)` this state must carry at `now`.
 
-        The single owner of the rollover policy. `hour_started <= 0` means the
-        window never started. A backwards clock keeps the old window. A
-        rollover within the slack after the hour resets the count: normal time
-        passed. A larger jump cannot prove that an allowance was earned, so the
-        window restarts at `now` with the spent count kept, which bounds the
-        loss to one hour. `commit` compares a claimed window against this.
+        The single owner of the rollover policy. `hour_started == 0` means the
+        window never started; starting it keeps any recorded send, because
+        clearing them there would refund a budget from a hand-built state. A
+        backwards clock keeps the old window. A rollover within the slack after
+        the hour resets the count: normal time passed. A larger jump cannot
+        prove that an allowance was earned, so the window restarts at `now`
+        with the spent count kept, which bounds the loss to one hour. `commit`
+        compares a claimed window against this.
         """
-        if self.hour_started <= 0.0:
-            return now, 0
+        if self.hour_started == 0.0:
+            return now, self.hour_sends
         elapsed = now - self.hour_started
         if elapsed < HOUR_S:
             return self.hour_started, self.hour_sends
@@ -214,7 +216,16 @@ class State:
         sessions = self._writable_sessions(chat)
         session = sessions.get(chat, Session())
         sessions[chat] = replace(session, sends=session.sends + 1, last_send=now)
-        return replace(self, hour_sends=self.hour_sends + 1, sessions=sessions, updated_at=now)
+        # The first send also starts the window, so a spent count never exists
+        # without a window start to measure it against.
+        started = self.hour_started if self.hour_started != 0.0 else now
+        return replace(
+            self,
+            hour_started=started,
+            hour_sends=self.hour_sends + 1,
+            sessions=sessions,
+            updated_at=now,
+        )
 
     def stall(self, chat: str, now: float, limit: int) -> State:
         """Record a no-answer idle. At the limit, the session parks."""
@@ -459,6 +470,11 @@ class StateStore:
         hand-built State from laundering a budget through `commit`.
         """
         StateStore._check_hour_window(previous, new)
+        if len(new.sessions) > MAX_SESSIONS:
+            raise StateError(
+                f"sessions: {len(new.sessions)} entries exceed the {MAX_SESSIONS} cap; "
+                "refusing to drop budget records"
+            )
         for chat, old in previous.sessions.items():
             session = new.sessions.get(chat)
             if session is None:

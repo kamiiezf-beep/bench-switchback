@@ -212,6 +212,21 @@ class CommitOwnershipTest(unittest.TestCase):
                 store.commit(State(phase="parked", sessions={"a": Session(parked=True)}, updated_at=2.0))
             self.assertEqual(store.load().state.sessions["a"].sends, 4)
 
+    def test_commit_refuses_a_hand_built_state_over_the_session_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+            sessions = {f"chat-{index}": Session() for index in range(MAX_SESSIONS + 1)}
+            with self.assertRaises(StateError):
+                store.commit(State(phase="idle", sessions=sessions, updated_at=1.0))
+            self.assertFalse(store.path.exists())
+
+    def test_commit_accepts_a_state_at_the_session_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+            sessions = {f"chat-{index}": Session() for index in range(MAX_SESSIONS)}
+            store.commit(State(phase="idle", sessions=sessions, updated_at=1.0))
+            self.assertEqual(len(store.load().state.sessions), MAX_SESSIONS)
+
     def test_commit_refuses_to_overwrite_a_corrupt_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
@@ -302,6 +317,28 @@ class CommitWindowTest(unittest.TestCase):
         with self.assertRaises(StateError):
             self.commit_window(900.0, 0, 2.0)
         self.assertEqual(self.store.load().state.hour_started, 1000.0)
+
+    def test_first_run_window_initializes_cleanly(self):
+        self.commit_window(0.0, 0, 1.0)
+        self.commit_window(1000.0, 0, 2.0)
+        loaded = self.store.load().state
+        self.assertEqual(loaded.hour_started, 1000.0)
+        self.assertEqual(loaded.hour_sends, 0)
+
+    def test_uninitialized_window_cannot_refund_recorded_sends(self):
+        self.commit_window(0.0, 100, 1.0)
+        with self.assertRaises(StateError):
+            self.commit_window(1000.0, 0, 2.0)
+        loaded = self.store.load().state
+        self.assertEqual(loaded.hour_started, 0.0)
+        self.assertEqual(loaded.hour_sends, 100)
+
+    def test_starting_an_uninitialized_window_keeps_recorded_sends(self):
+        self.commit_window(0.0, 100, 1.0)
+        self.commit_window(1000.0, 100, 2.0)
+        loaded = self.store.load().state
+        self.assertEqual(loaded.hour_started, 1000.0)
+        self.assertEqual(loaded.hour_sends, 100)
 
     def test_rollover_plus_a_send_in_the_new_window_is_accepted(self):
         self.commit_window(1000.0, 12, 1.0)
@@ -564,6 +601,16 @@ class BudgetTest(unittest.TestCase):
         state = State(hour_started=start, hour_sends=100).tick(jumped_at)
         later = state.tick(jumped_at + HOUR_S)
         self.assertEqual(later.hour_sends, 0)
+
+    def test_first_spend_initializes_the_window(self):
+        state = State().spend("chat", 1000.0)
+        self.assertEqual(state.hour_started, 1000.0)
+        self.assertEqual(state.hour_sends, 1)
+
+    def test_tick_on_uninitialized_window_keeps_recorded_sends(self):
+        ticked = State(hour_started=0.0, hour_sends=100).tick(1000.0)
+        self.assertEqual(ticked.hour_started, 1000.0)
+        self.assertEqual(ticked.hour_sends, 100)
 
     def test_hourly_budget_refuses(self):
         state = State(hour_started=1.0, hour_sends=100)
