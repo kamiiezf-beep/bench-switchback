@@ -1,38 +1,87 @@
-"""Command line entry point. Scaffold: doctor and status report honestly
-about what is not built yet instead of pretending."""
+"""Command line entry point: doctor and status."""
 
-import platform
+from __future__ import annotations
+
 import sys
+from datetime import datetime
+from pathlib import Path
+
+from .config import app_home, load_config
+from .doctor import FAIL, PASS, UNKNOWN, format_check, probe_environment, run_checks
+from .state import StateStore
+
+USAGE = "usage: bench-switchback [--config PATH] {doctor,status}"
 
 
-def doctor() -> int:
-    checks = [
-        ("macOS", platform.mac_ver()[0] or "not macOS"),
-        ("architecture", platform.machine()),
-        ("python", platform.python_version()),
-        ("wgcf", "not checked yet (task T04)"),
-        ("wireproxy", "not checked yet (task T04)"),
-        ("tor", "not checked yet (task T05)"),
-        ("proxy", "not built yet (task T02)"),
-    ]
-    for name, value in checks:
-        print(f"{name}: {value}")
-    return 0
+def _stamp(value: float | None) -> str:
+    if not value:
+        return "never"
+    return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def status() -> int:
-    print("bench-switchback scaffold: no routes running yet. See TASKS.md.")
-    return 0
+def doctor(config_path: Path | None = None) -> int:
+    results = run_checks(probe_environment(config_path))
+    for result in results:
+        print(format_check(result))
+    passed = sum(1 for result in results if result.status == PASS)
+    failed = sum(1 for result in results if result.status == FAIL)
+    unknown = sum(1 for result in results if result.status == UNKNOWN)
+    print(f"{len(results)} checks: {passed} passed, {failed} failed, {unknown} unknown")
+    return 0 if failed == 0 else 1
 
 
-def main(argv=None) -> int:
+def status(config_path: Path | None = None) -> int:
+    config, config_issues = load_config(config_path)
+    loaded = StateStore(app_home() / "state.json").load()
+    state = loaded.state
+    route = state.route or (config.route.name if config else "unknown")
+    hourly = config.resume.hourly_budget if config else "?"
+    parked = sum(1 for session in state.sessions.values() if session.parked)
+    print(f"phase: {state.phase}")
+    print(f"route: {route}")
+    print(f"exit: {state.exit_ip or 'none'}")
+    print(f"hour sends: {state.hour_sends}/{hourly}")
+    print(f"sessions: {len(state.sessions)} tracked, {parked} parked")
+    print(f"rotations: {len(state.rotations)}")
+    print(f"updated: {_stamp(state.updated_at)}")
+    if state.note:
+        print(f"note: {state.note}")
+    issues = [*config_issues, *loaded.issues]
+    for issue in issues:
+        print(f"error: {issue}", file=sys.stderr)
+    return 1 if issues else 0
+
+
+def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    command = argv[0] if argv else "status"
+    config_path: Path | None = None
+    command: str | None = None
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token in ("-h", "--help"):
+            print(USAGE)
+            return 0
+        if token == "--config":
+            if index + 1 >= len(argv):
+                print(USAGE, file=sys.stderr)
+                return 2
+            config_path = Path(argv[index + 1])
+            index += 2
+            continue
+        if command is not None:
+            print(f"unexpected argument: {token}", file=sys.stderr)
+            print(USAGE, file=sys.stderr)
+            return 2
+        command = token
+        index += 1
+
+    command = command or "status"
     if command == "doctor":
-        return doctor()
+        return doctor(config_path)
     if command == "status":
-        return status()
-    print(f"unknown command: {command}. Try: doctor, status")
+        return status(config_path)
+    print(f"unknown command: {command}. Try: doctor, status", file=sys.stderr)
     return 2
 
 
