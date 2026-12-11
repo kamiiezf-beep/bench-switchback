@@ -180,6 +180,38 @@ class CommitOwnershipTest(unittest.TestCase):
                 store.commit(State(phase="idle", sessions={}, updated_at=2.0))
             self.assertIn("a", store.load().state.sessions)
 
+    def test_commit_cannot_unpark_a_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+            parked = State(
+                phase="parked",
+                sessions={"a": Session(sends=40, parked=True, parked_reason="permission wait")},
+                updated_at=1.0,
+            )
+            store.commit(parked)
+            with self.assertRaises(StateError):
+                store.commit(
+                    State(
+                        phase="parked",
+                        sessions={"a": Session(sends=40, parked=False)},
+                        updated_at=2.0,
+                    )
+                )
+            self.assertTrue(store.load().state.sessions["a"].parked)
+
+    def test_commit_keeps_a_parked_session_record_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+            parked = State(
+                phase="parked",
+                sessions={"a": Session(sends=4, parked=True, parked_reason="permission wait")},
+                updated_at=1.0,
+            )
+            store.commit(parked)
+            with self.assertRaises(StateError):
+                store.commit(State(phase="parked", sessions={"a": Session(parked=True)}, updated_at=2.0))
+            self.assertEqual(store.load().state.sessions["a"].sends, 4)
+
     def test_commit_refuses_to_overwrite_a_corrupt_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
@@ -188,6 +220,93 @@ class CommitOwnershipTest(unittest.TestCase):
             with self.assertRaises(StateError):
                 store.commit(State(phase="parked", updated_at=1.0))
             self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
+
+
+class CommitWindowTest(unittest.TestCase):
+    """The rollover policy is enforced on the persisted write, not only in tick."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = StateStore(Path(self.tmp.name) / "state.json")
+
+    def commit_window(self, started, sends, at):
+        self.store.commit(
+            State(phase="idle", hour_started=started, hour_sends=sends, updated_at=at)
+        )
+
+    def test_rollover_through_tick_then_commit_resets(self):
+        self.commit_window(1000.0, 12, 1.0)
+        ticked = self.store.load().state.tick(1000.0 + HOUR_S)
+        self.store.commit(ticked)
+        loaded = self.store.load().state
+        self.assertEqual(loaded.hour_started, 1000.0 + HOUR_S)
+        self.assertEqual(loaded.hour_sends, 0)
+
+    def test_exactly_sixty_minutes_is_a_legal_rollover(self):
+        self.commit_window(1000.0, 12, 1.0)
+        self.commit_window(1000.0 + HOUR_S, 0, 2.0)
+        loaded = self.store.load().state
+        self.assertEqual(loaded.hour_started, 1000.0 + HOUR_S)
+        self.assertEqual(loaded.hour_sends, 0)
+
+    def test_sixty_five_minutes_is_a_legal_rollover(self):
+        self.commit_window(1000.0, 12, 1.0)
+        self.commit_window(1000.0 + HOUR_S + CLOCK_JUMP_SLACK_S, 0, 2.0)
+        self.assertEqual(self.store.load().state.hour_sends, 0)
+
+    def test_one_second_past_the_slack_keeps_the_spent_count(self):
+        self.commit_window(1000.0, 12, 1.0)
+        start = 1000.0 + HOUR_S + CLOCK_JUMP_SLACK_S + 1.0
+        with self.assertRaises(StateError):
+            self.commit_window(start, 0, 2.0)
+        self.assertEqual(self.store.load().state.hour_sends, 12)
+        self.commit_window(start, 12, 3.0)
+        loaded = self.store.load().state
+        self.assertEqual(loaded.hour_started, start)
+        self.assertEqual(loaded.hour_sends, 12)
+
+    def test_early_rollover_is_refused(self):
+        self.commit_window(1000.0, 12, 1.0)
+        with self.assertRaises(StateError):
+            self.commit_window(1000.0 + HOUR_S - 1.0, 0, 2.0)
+        self.assertEqual(self.store.load().state.hour_started, 1000.0)
+
+    def test_forward_jump_keeps_the_spent_count(self):
+        self.commit_window(1000.0, 12, 1.0)
+        with self.assertRaises(StateError):
+            self.commit_window(1000.0 + 5 * HOUR_S, 0, 2.0)
+        self.assertEqual(self.store.load().state.hour_sends, 12)
+
+    def test_backward_then_forward_jump_keeps_the_spent_count(self):
+        self.commit_window(1000.0, 100, 1.0)
+        back = self.store.load().state.tick(500.0)
+        forward = back.tick(1000.0 + 5 * HOUR_S)
+        with self.assertRaises(StateError):
+            self.store.commit(
+                State(phase="idle", hour_started=forward.hour_started, hour_sends=0, updated_at=2.0)
+            )
+        self.store.commit(forward)
+        self.assertEqual(self.store.load().state.hour_sends, 100)
+
+    def test_one_second_move_cannot_reset_the_hour(self):
+        self.commit_window(1000.0, 100, 1.0)
+        with self.assertRaises(StateError):
+            self.commit_window(1001.0, 0, 2.0)
+        loaded = self.store.load().state
+        self.assertEqual(loaded.hour_started, 1000.0)
+        self.assertEqual(loaded.hour_sends, 100)
+
+    def test_backward_window_movement_is_refused(self):
+        self.commit_window(1000.0, 100, 1.0)
+        with self.assertRaises(StateError):
+            self.commit_window(900.0, 0, 2.0)
+        self.assertEqual(self.store.load().state.hour_started, 1000.0)
+
+    def test_rollover_plus_a_send_in_the_new_window_is_accepted(self):
+        self.commit_window(1000.0, 12, 1.0)
+        self.commit_window(1000.0 + HOUR_S, 1, 2.0)
+        self.assertEqual(self.store.load().state.hour_sends, 1)
 
 
 class AtomicWriteTest(unittest.TestCase):

@@ -15,8 +15,19 @@ lands parked with the exit cleared, because the old egress is no longer proven.
 Budget counters survive a restart: a crash must not refund an allowance. A
 forward clock jump past the hour does not refund it either; the window restarts
 at the new time and the spent count is kept, so at most the next hour is lost.
+`State.window_at` is the one place that policy lives, and `commit` checks every
+claimed window change against it, so a one-second move of `hour_started` cannot
+reset the count. The window never moves backwards and never refunds.
+
 The session table never evicts a tracked chat. At the cap, tracking a new chat
-fails instead of dropping an old budget record.
+fails instead of dropping an old budget record. The cap is 500 chats; an
+operator with more chats than that must finish or reset one of them, because a
+new chat cannot be tracked until a record leaves the table.
+
+One writer per ledger. `StateStore` reads and rewrites the whole file and does
+not lock it, so two running daemons that share a state path will lose writes and
+can interleave their budgets. T10 enforces a single daemon instance; until then
+the caller owns that guarantee and must not start a second writer.
 
 A directory fsync failure raises OSError after the rename. The new ledger is in
 place at that point, but its survival of a power loss is not proven; callers
@@ -151,22 +162,31 @@ class State:
     note: str | None = None
     updated_at: float = 0.0
 
-    def tick(self, now: float) -> State:
-        """Roll the hourly window without ever refunding a spent allowance.
+    def window_at(self, now: float) -> tuple[float, int]:
+        """Return `(hour_started, hour_sends)` this state must carry at `now`.
 
-        A backwards clock keeps the old window. A rollover within the slack
-        after the hour resets the count: normal time passed. A larger jump
-        cannot prove that an allowance was earned, so the window restarts at
-        `now` with the spent count kept. That bounds the loss to one hour.
+        The single owner of the rollover policy. `hour_started <= 0` means the
+        window never started. A backwards clock keeps the old window. A
+        rollover within the slack after the hour resets the count: normal time
+        passed. A larger jump cannot prove that an allowance was earned, so the
+        window restarts at `now` with the spent count kept, which bounds the
+        loss to one hour. `commit` compares a claimed window against this.
         """
         if self.hour_started <= 0.0:
-            return replace(self, hour_started=now, hour_sends=0, updated_at=now)
+            return now, 0
         elapsed = now - self.hour_started
         if elapsed < HOUR_S:
-            return self
+            return self.hour_started, self.hour_sends
         if elapsed > HOUR_S + CLOCK_JUMP_SLACK_S:
-            return replace(self, hour_started=now, updated_at=now)
-        return replace(self, hour_started=now, hour_sends=0, updated_at=now)
+            return now, self.hour_sends
+        return now, 0
+
+    def tick(self, now: float) -> State:
+        """Roll the hourly window without ever refunding a spent allowance."""
+        started, sends = self.window_at(now)
+        if started == self.hour_started and sends == self.hour_sends:
+            return self
+        return replace(self, hour_started=started, hour_sends=sends, updated_at=now)
 
     def can_send(self, chat: str, session_budget: int, hourly_budget: int) -> str | None:
         """Return the refusal reason, or None when a send is allowed."""
@@ -407,7 +427,12 @@ class StateStore:
 
         There is no public write of an arbitrary State. A phase change must be
         legal from the phase on disk, and a corrupt or unreadable ledger is
-        never overwritten.
+        never overwritten. Counters may only grow: the hourly window may move
+        forward only as `State.window_at` allows, and a parked session cannot be
+        un-parked by a write.
+
+        One writer per path. Two processes committing to the same ledger will
+        lose each other's writes; T10 enforces the single daemon instance.
         """
         if state.phase not in PHASES:
             raise IllegalTransition(f"unknown phase: {state.phase!r}")
@@ -433,14 +458,47 @@ class StateStore:
         The operations above only add to counters. Refusing decreases keeps a
         hand-built State from laundering a budget through `commit`.
         """
-        if new.hour_started == previous.hour_started and new.hour_sends < previous.hour_sends:
-            raise StateError("hour_sends cannot go down inside the same window")
+        StateStore._check_hour_window(previous, new)
         for chat, old in previous.sessions.items():
             session = new.sessions.get(chat)
             if session is None:
                 raise StateError(f"sessions.{chat}: a tracked budget record cannot be dropped")
             if session.sends < old.sends or session.stalls < old.stalls:
                 raise StateError(f"sessions.{chat}: counters cannot go down")
+            if old.parked and not session.parked:
+                # Un-parking needs a recovery operation that re-checks the
+                # route. A plain write would skip that proof.
+                raise StateError(
+                    f"sessions.{chat}: a parked session cannot be un-parked by commit"
+                )
+
+    @staticmethod
+    def _check_hour_window(previous: State, new: State) -> None:
+        """A claimed window must match the rollover policy for its start time.
+
+        The claimed `hour_started` is the only time a caller supplies here, so
+        it is checked as the moment of rollover against the persisted window.
+        A decrease is always refused: a clock that goes back cannot refund. A
+        move inside the hour is refused outright, so shifting `hour_started` by
+        a second cannot reset a count. A move within the slack of the hour
+        resets, and a larger jump keeps the spent count.
+        """
+        if new.hour_started < previous.hour_started:
+            raise StateError(
+                f"hour_started cannot go backwards "
+                f"({previous.hour_started} -> {new.hour_started})"
+            )
+        started, sends = previous.window_at(new.hour_started)
+        if started != new.hour_started:
+            raise StateError(
+                f"hour_started {previous.hour_started} -> {new.hour_started} is not a legal "
+                f"rollover; the window starts only after {HOUR_S:.0f}s"
+            )
+        if new.hour_sends < sends:
+            raise StateError(
+                f"hour_sends cannot go down across a window change "
+                f"({previous.hour_sends} -> {new.hour_sends})"
+            )
 
     def _failed(self, reason: str, preserve_corrupt: bool) -> LoadResult:
         issues = [reason]

@@ -2,6 +2,21 @@
 
 Newest first. Superseded decisions are marked, not deleted.
 
+## 2026-12-11 — Rollover is a state-owned operation; one writer per ledger
+
+Review finding on PR #3: `commit` accepted a one-second change of
+`hour_started` with `hour_sends` reset to zero, which refunded a spent
+hourly budget. Closed by moving the rollover policy into
+`State.window_at` and checking every claimed window on write: the
+window may not move backwards, a move inside the hour is refused, a
+move within `CLOCK_JUMP_SLACK_S` (300 s) past the hour resets, and a
+larger jump restarts the window with the spent count kept. A parked
+session cannot be un-parked by `commit`; recovery will land with the
+session-recovery packet. `StateStore` is documented as single-writer,
+with T10 enforcing one daemon instance. The 500-session cap never
+evicts: at the cap a new chat is refused, so operators must retire a
+record before another chat can be tracked.
+
 ## 2026-12-11 — Browser lane review adopted
 
 ChatGPT's browser-lane review (docs/reviews/browser-lane-review.md)
