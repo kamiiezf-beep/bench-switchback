@@ -21,13 +21,26 @@ on Monterey.
   for a verified client.
 - Tests: the hardware tests themselves; record raw output.
 
-## T01 — Package skeleton and config
+## T01 — Config, state, CLI, doctor
 
-- Scope: `config.py`, `state.py`, `cli.py` with `status` and `doctor`
-  stubs, typed config with defaults from SPEC.md, state ledger persistence.
-- Accept: config rejects unknown keys and wrong types; state survives a
-  restart; `doctor` prints one line per check with pass/fail.
-- Tests: config validation, state round-trip, CLI smoke.
+- Scope: `config.py` (typed validation, defaults from SPEC.md,
+  unknown keys rejected, versioned schema that can grow a routing
+  section by migration), `state.py` (versioned schema, single
+  state-machine owner with a legal transition table, atomic writes,
+  corrupt/incomplete state parks fail-closed on restart), `cli.py`
+  with working `status` and a complete minimal `doctor` (checks that
+  cannot run yet report UNKNOWN with the gate named, never pass).
+  Strict-mode semantics defined in config: unknown target blocked,
+  missing route blocked, direct routing only when explicitly
+  authorized (`proxy_required` / `explicit_direct_allowed` /
+  `blocked`). No network routes, proxy, resume, or lockout work.
+- Accept: config rejects unknown keys and wrong types; state survives
+  a restart and parks fail-closed on corruption; only `state.py`
+  writes state; `doctor` prints one line per check with
+  PASS/FAIL/UNKNOWN and exits 1 only on FAIL.
+- Tests: config validation, every legal transition plus illegal
+  cases, corruption, interrupted atomic write, startup recovery,
+  CLI and doctor behavior. unittest only, no network.
 
 ## T02 — CONNECT proxy (blocked on T00 proxy-bypass test)
 
