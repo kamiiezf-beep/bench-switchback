@@ -5,6 +5,17 @@ earlier ones merged. Each packet lists scope, acceptance criteria, and the
 tests that must exist. The harness stops and reports if an assumption fails
 on Monterey.
 
+## T00 — Target-machine compatibility spike (gates T02 and T04)
+
+- Scope: run docs/test-plan.md Tests 1–5 on the 2016 MacBook Pro. Prove
+  the exact client (OpenCode build, pi Node lane, or Aider), Python,
+  `wgcf`, `wireproxy`, and Tor on Monterey 12.7.6 x86_64, including the
+  proxy-bypass test (client must fail with the proxy stopped).
+- Accept: results recorded in docs/test-plan.md with versions; a client
+  is named as verified, or the project pivots to a generic egress guard
+  for a verified client.
+- Tests: the hardware tests themselves; record raw output.
+
 ## T01 — Package skeleton and config
 
 - Scope: `config.py`, `state.py`, `cli.py` with `status` and `doctor`
@@ -13,10 +24,11 @@ on Monterey.
   restart; `doctor` prints one line per check with pass/fail.
 - Tests: config validation, state round-trip, CLI smoke.
 
-## T02 — CONNECT proxy
+## T02 — CONNECT proxy (blocked on T00 proxy-bypass test)
 
 - Scope: `proxy.py`. HTTP CONNECT listener, keepalive both sockets, drain on
-  upstream FIN, per-edge failure counting, strict mode.
+  upstream FIN, per-edge failure counting, strict mode, resource caps
+  (concurrent tunnels, buffers, idle lifetime, log volume).
 - Accept: a client can fetch HTTPS through the proxy to a local test server;
   a finished response is not turned into a reset; strict mode fails closed.
 - Tests: fake upstream over loopback; reset-avoidance case; strict-mode case.
@@ -91,6 +103,24 @@ on Monterey.
 - Scope: `relay://` pool entries, TLS CONNECT to a user-owned VPS relay,
   sticky egress block with rotation on burn.
 - Accept: relay rotation verifies like every other route.
+
+## T13 — Failure injection
+
+- Scope: scripted failure tests: proxy stopped (client must fail),
+  WARP registration failure and repeated `/64`, Tor NEWNYM with no exit
+  change, sleep/wake with Wi-Fi change, daemon killed mid-rotation
+  (restart must land fail-closed and parked), pool node that lies about
+  its exit.
+- Accept: every injected failure ends in a named, parked, or recovered
+  state — never a spin, never a silent direct connection.
+
+## T14 — Resource budgets
+
+- Scope: measure CPU, RAM, open file descriptors, log growth, battery,
+  and thermal behavior on the target machine during a long session.
+  `doctor` reports resident memory per managed process.
+- Accept: budgets in SPEC.md hold with the client, browser, Tor, and
+  wireproxy all running.
 
 ## T12 — GUI shell (later, optional)
 

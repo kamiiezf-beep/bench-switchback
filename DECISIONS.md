@@ -2,6 +2,17 @@
 
 Newest first. Superseded decisions are marked, not deleted.
 
+## 2026-12-11 — Partner review adopted; T00 gates the build
+
+ChatGPT's architecture review (docs/reviews/) is adopted in full. T00
+(target-machine compatibility spike) gates T02 and T04: no client is
+assumed to run on Monterey until proven on the 2016 MacBook Pro,
+including the proxy-bypass test. CLI-first is confirmed (no FastAPI
+dashboard in v1). The PyPI "opencode-unlimited" recommendation is
+retracted as unverified; `opencode-v1-legacy-cpu` exists but its
+Monterey suitability is unknown until tested. Rotation success is three
+separate proofs: route changed, exit verified, service accepted.
+
 ## 2026-12-11 — Proxy-only, userspace routes, no TUN
 
 Monterey cannot run the official WARP client, and a macOS TUN needs Apple

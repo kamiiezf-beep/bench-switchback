@@ -69,6 +69,31 @@ Try, in order, and record which install and launch:
 
 Result: _pending_
 
+## Test 6 — Proxy bypass (gates T02)
+
+With a client running through the proxy, stop the proxy and make the
+client send a request. Pass: the request fails. If it succeeds, the
+client has a direct path and the design is not fail-closed.
+
+Result: _pending_
+
+## Test 7 — Service acceptance
+
+After a verified rotation, send one harmless request through the new
+exit. Pass: the provider accepts it. A changed IP with a still-walled
+service is a walled exit, not a success.
+
+Result: _pending_
+
+## Test 8 — Sleep, wake, crash
+
+Rotate once, sleep the Mac, wake it on a different Wi-Fi network if
+possible, and confirm the daemon re-verifies egress before resuming.
+Then kill the daemon mid-rotation and confirm it restarts fail-closed
+and parked.
+
+Result: _pending_
+
 ## Decision after tests
 
 - Test 3 passes → build the WARP route first (T04).

@@ -56,8 +56,23 @@ from outside (egress check), never on the route's own say-so.
 
 - Watches the client log (`~/.local/share/opencode/log/opencode.log` for
   OpenCode; pluggable log patterns for other clients).
-- Decides when a limit error is real (confirmed pattern, not a transient
-  5xx) and drives rotation.
+- Decides when a limit error is real: a structured error pattern, not a
+  loose substring match, and never a transient 5xx. Before rotating it
+  records the raw log line, timestamp, and route/exit/session state.
+- One state machine owns every transition: idle, checking route,
+  rotating, verifying exit, verifying service acceptance, resuming,
+  parked, failed. Guard, proxy, and resume read state; only the state
+  machine writes it.
+- Rotation has three separate proofs: route changed, exit verified from
+  outside, and service accepted a request. A verified exit that the
+  service still walls is a walled exit, not a success.
+- Sleep, wake, and network changes invalidate the route. After wake the
+  daemon re-verifies egress before resuming anything.
+- WARP re-registration is rate-capped with backoff. Registration
+  failure, repeated `/64`, and Cloudflare-side refusal land in a named
+  "WARP unavailable" state, never a retry spin.
+- Tor is a parked fallback: it engages only on a confirmed limit error
+  with a quiet session, never as a silent mid-session swap.
 - WARP rotations wait for the session to go quiet first, because reconnecting
   resets live sockets. Tor and pool rotations are immediate, with a 75 s
   cooldown.
@@ -103,8 +118,13 @@ from outside (egress check), never on the route's own say-so.
 ### 7. Persistence
 
 - launchd LaunchAgent (user) for the guard. No root daemon in v1.
-- State in `~/Library/Application Support/bench-switchback/`.
+- State in `~/Library/Application Support/bench-switchback/`, written
+  atomically on every transition. After sleep, crash, or power loss the
+  daemon restarts fail-closed and parked, then re-verifies egress.
 - Kill switch file checked every guard tick.
+- The proxy binds loopback only and is never exposed on a LAN interface.
+  Any local process can use a loopback proxy; v1 accepts that boundary
+  explicitly and logs proxy usage where the OS allows.
 
 ## Acceptance criteria for v1
 
