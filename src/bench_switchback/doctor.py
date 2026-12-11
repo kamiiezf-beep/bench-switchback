@@ -143,7 +143,7 @@ def run_checks(env: Environment) -> tuple[CheckResult, ...]:
         CheckResult(
             "egress",
             UNKNOWN,
-            "no route built yet; egress verification lands in T03 (warp=on in T04)",
+            "no route built yet; egress verification lands in T03",
         )
     )
 

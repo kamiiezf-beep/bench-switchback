@@ -6,7 +6,16 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from bench_switchback.config import Config, load_config, parse_config
+from bench_switchback.config import (
+    CONFIG_SCHEMA_VERSION,
+    STRICT_BLOCKED,
+    STRICT_EXPLICIT_DIRECT,
+    STRICT_MODES,
+    STRICT_PROXY_REQUIRED,
+    Config,
+    load_config,
+    parse_config,
+)
 
 
 class DefaultsTest(unittest.TestCase):
@@ -14,7 +23,7 @@ class DefaultsTest(unittest.TestCase):
         config = Config()
         self.assertEqual(config.proxy.host, "127.0.0.1")
         self.assertEqual(config.proxy.port, 41987)
-        self.assertFalse(config.proxy.strict)
+        self.assertEqual(config.proxy.strict_mode, STRICT_PROXY_REQUIRED)
         self.assertEqual(config.route.name, "warp-userspace")
         self.assertEqual(config.tor.cooldown_s, 75)
         self.assertFalse(config.lockout.enabled)
@@ -24,6 +33,59 @@ class DefaultsTest(unittest.TestCase):
         config, issues = parse_config({})
         self.assertEqual(issues, [])
         self.assertEqual(config, Config())
+
+
+class SchemaVersionTest(unittest.TestCase):
+    def test_absent_version_means_current(self):
+        config, issues = parse_config({})
+        self.assertEqual(issues, [])
+        self.assertEqual(config, Config())
+
+    def test_current_version_accepted(self):
+        config, issues = parse_config({"schema_version": CONFIG_SCHEMA_VERSION})
+        self.assertEqual(issues, [])
+        self.assertEqual(config, Config())
+
+    def test_newer_version_refused_with_upgrade_message(self):
+        config, issues = parse_config({"schema_version": CONFIG_SCHEMA_VERSION + 1})
+        self.assertIsNone(config)
+        self.assertTrue(any("newer than this build supports" in issue for issue in issues))
+        self.assertTrue(any("upgrade bench-switchback" in issue for issue in issues))
+
+    def test_wrong_type_refused(self):
+        _, issues = parse_config({"schema_version": "1"})
+        self.assertTrue(any("schema_version: expected int" in issue for issue in issues))
+
+    def test_older_version_without_migration_refused(self):
+        _, issues = parse_config({"schema_version": 0})
+        self.assertTrue(any("no migration registered" in issue for issue in issues))
+
+    def test_version_does_not_appear_as_unknown_section(self):
+        _, issues = parse_config({"schema_version": 1})
+        self.assertFalse(any("unknown section" in issue for issue in issues))
+
+
+class StrictModeTest(unittest.TestCase):
+    def test_all_three_modes_accepted(self):
+        for mode in STRICT_MODES:
+            with self.subTest(mode=mode):
+                config, issues = parse_config({"proxy": {"strict_mode": mode}})
+                self.assertEqual(issues, [])
+                self.assertEqual(config.proxy.strict_mode, mode)
+
+    def test_unknown_mode_refused(self):
+        _, issues = parse_config({"proxy": {"strict_mode": "lax"}})
+        self.assertTrue(any("proxy.strict_mode" in issue for issue in issues))
+
+    def test_blocked_is_a_mode(self):
+        config, issues = parse_config({"proxy": {"strict_mode": STRICT_BLOCKED}})
+        self.assertEqual(issues, [])
+        self.assertEqual(config.proxy.strict_mode, STRICT_BLOCKED)
+
+    def test_explicit_direct_is_a_mode(self):
+        config, issues = parse_config({"proxy": {"strict_mode": STRICT_EXPLICIT_DIRECT}})
+        self.assertEqual(issues, [])
+        self.assertEqual(config.proxy.strict_mode, STRICT_EXPLICIT_DIRECT)
 
 
 class RejectionTest(unittest.TestCase):
@@ -109,13 +171,14 @@ class LoadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.toml"
             path.write_text(
-                "[proxy]\nport = 42000\nstrict = true\n\n[route]\nname = \"tor\"\n",
+                "schema_version = 1\n\n[proxy]\nport = 42000\n"
+                'strict_mode = "explicit_direct_allowed"\n\n[route]\nname = "tor"\n',
                 encoding="utf-8",
             )
             config, issues = load_config(path)
             self.assertEqual(issues, [])
             self.assertEqual(config.proxy.port, 42000)
-            self.assertTrue(config.proxy.strict)
+            self.assertEqual(config.proxy.strict_mode, STRICT_EXPLICIT_DIRECT)
             self.assertEqual(config.route.name, "tor")
 
     def test_malformed_toml(self):

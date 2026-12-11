@@ -131,14 +131,17 @@ class StatusTest(unittest.TestCase):
         self.assertIn("route: warp-userspace", output.getvalue())
         self.assertIn("updated: never", output.getvalue())
 
-    def test_status_survives_corrupt_state(self):
+    def test_status_reports_corrupt_state_and_leaves_it_in_place(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
             os.environ, {"BENCH_SWITCHBACK_HOME": tmp}
         ):
-            (Path(tmp) / "state.json").write_text("{broken", encoding="utf-8")
+            ledger = Path(tmp) / "state.json"
+            ledger.write_text("{broken", encoding="utf-8")
             output, errors = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
                 code = cli.status()
+            self.assertTrue(ledger.exists(), "status must not move a corrupt ledger")
+            self.assertFalse((Path(tmp) / "state.json.corrupt").exists())
         self.assertEqual(code, 1)
         self.assertIn("phase: parked", output.getvalue())
         self.assertIn("state corrupt", errors.getvalue())

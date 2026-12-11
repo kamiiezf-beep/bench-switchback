@@ -4,6 +4,11 @@ Unknown keys and type errors are failures, not warnings. A config typo that
 silently keeps a default port sends traffic somewhere the operator did not
 choose, and a proxy that starts on the wrong port is worse than one that
 refuses to start.
+
+The file carries `schema_version` (defaults to 1 when absent). A newer file
+than this build supports is refused with an upgrade message. An older file is
+upgraded through `_MIGRATIONS`, so a future routing section is added by
+migration, never by rewriting the operator's file.
 """
 
 from __future__ import annotations
@@ -20,6 +25,27 @@ from urllib.parse import urlsplit
 ROUTE_NAMES = ("warp-userspace", "tor", "pool")
 POOL_SCHEMES = ("socks5", "socks5h", "http", "https")
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+# Strict-mode vocabulary. Documented here now; the proxy and routing modules
+# enforce it later. In every mode an unknown target, a missing or unavailable
+# route, a failed handshake and an in-progress transition are blocked. The
+# modes differ only in whether an explicitly authorized target may leave
+# without a route.
+# - proxy_required: every request needs a route. No direct egress, ever.
+# - explicit_direct_allowed: direct egress only for targets the operator lists
+#   explicitly. Nothing is authorized by default.
+# - blocked: no egress at all (kill switch).
+STRICT_PROXY_REQUIRED = "proxy_required"
+STRICT_EXPLICIT_DIRECT = "explicit_direct_allowed"
+STRICT_BLOCKED = "blocked"
+STRICT_MODES = (STRICT_PROXY_REQUIRED, STRICT_EXPLICIT_DIRECT, STRICT_BLOCKED)
+
+CONFIG_SCHEMA_VERSION = 1
+
+# version -> function upgrading a raw config table to the next version. A
+# future routing section lands here as version 2, so an existing config keeps
+# working instead of being rejected or rewritten by hand.
+_MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {}
 
 
 def app_home() -> Path:
@@ -39,7 +65,7 @@ def default_config_path() -> Path:
 class ProxyConfig:
     host: str = "127.0.0.1"
     port: int = 41987
-    strict: bool = False
+    strict_mode: str = STRICT_PROXY_REQUIRED
     max_tunnels: int = 64
     idle_timeout_s: int = 120
     buffer_bytes: int = 65536
@@ -136,6 +162,12 @@ def _route_name(value: str) -> str | None:
     return None
 
 
+def _strict_mode(value: str) -> str | None:
+    if value not in STRICT_MODES:
+        return f"must be one of {', '.join(STRICT_MODES)}, got {value!r}"
+    return None
+
+
 def _nodes(value: list[Any]) -> str | None:
     for node in value:
         if not isinstance(node, str):
@@ -172,7 +204,7 @@ _SPEC: dict[str, dict[str, tuple[type, Validator, Any]]] = {
     "proxy": {
         "host": (str, _loopback, "127.0.0.1"),
         "port": (int, _port, 41987),
-        "strict": (bool, _ok, False),
+        "strict_mode": (str, _strict_mode, STRICT_PROXY_REQUIRED),
         "max_tunnels": (int, _int_range(1, 1024), 64),
         "idle_timeout_s": (int, _int_range(5, 3600), 120),
         "buffer_bytes": (int, _int_range(4096, 1 << 20), 65536),
@@ -239,10 +271,36 @@ def _check_section(
     return values
 
 
+def _upgrade(raw: dict[str, Any], version: int) -> tuple[dict[str, Any] | None, list[str]]:
+    while version < CONFIG_SCHEMA_VERSION:
+        step = _MIGRATIONS.get(version)
+        if step is None:
+            return None, [
+                f"schema_version {version}: no migration registered to {CONFIG_SCHEMA_VERSION}"
+            ]
+        raw = step(raw)
+        version += 1
+    return raw, []
+
+
 def parse_config(raw: dict[str, Any]) -> tuple[Config | None, list[str]]:
     issues: list[str] = []
     if not isinstance(raw, dict):
         return None, ["config root must be a table"]
+    raw = dict(raw)
+    version = raw.pop("schema_version", CONFIG_SCHEMA_VERSION)
+    if type(version) is not int:
+        return None, [f"schema_version: expected int, got {type(version).__name__}"]
+    if version > CONFIG_SCHEMA_VERSION:
+        return None, [
+            f"schema_version {version} is newer than this build supports "
+            f"({CONFIG_SCHEMA_VERSION}); upgrade bench-switchback"
+        ]
+    if version < CONFIG_SCHEMA_VERSION:
+        upgraded, migration_issues = _upgrade(raw, version)
+        if upgraded is None:
+            return None, migration_issues
+        raw = upgraded
     for name in raw:
         if name not in _SPEC:
             issues.append(f"{name}: unknown section")

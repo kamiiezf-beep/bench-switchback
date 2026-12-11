@@ -32,7 +32,8 @@ def doctor(config_path: Path | None = None) -> int:
 
 def status(config_path: Path | None = None) -> int:
     config, config_issues = load_config(config_path)
-    loaded = StateStore(app_home() / "state.json").load()
+    # status is read-only: a corrupt ledger is reported, never moved aside.
+    loaded = StateStore(app_home() / "state.json").load(preserve_corrupt=False)
     state = loaded.state
     route = state.route or (config.route.name if config else "unknown")
     hourly = config.resume.hourly_budget if config else "?"
