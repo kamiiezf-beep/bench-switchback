@@ -2,6 +2,18 @@
 
 Newest first. Superseded decisions are marked, not deleted.
 
+## 2026-12-11 — Client candidates ranked for T00
+
+From assignment 2 (docs/reviews/client-compatibility-review.md): Pi 1.0
++ Node 22.19.x + pi-bansos leads (explicit CONNECT config required;
+direct fallback must be rejected); Aider + Python 3.12 is the control;
+amstel8/opencode-legacy-cpu (OpenCode 2.4.5, documented macOS 12 runs)
+is the OpenCode-shaped candidate with a runtime-provenance caveat;
+official OpenCode 1.x is excluded (Bun macOS 13 floor);
+leohenon/opencode-v1-legacy-cpu does not exist (404) and is removed.
+Node 24+ is rejected on Monterey. No candidate is proxy-compliant
+until the no-bypass test passes on hardware.
+
 ## 2026-12-11 — Partner review adopted; T00 gates the build
 
 ChatGPT's architecture review (docs/reviews/) is adopted in full. T00
