@@ -24,7 +24,8 @@ project rebuilds the mechanism from parts that still work on Monterey:
 
 Status: **scaffold**. The spec, architecture, and task packets are in place so
 a coding harness (Freebuff, DeepSeek Harness, or similar) can build the
-implementation task by task. See [TASKS.md](TASKS.md).
+implementation task by task. See [TASKS.md](TASKS.md) and the
+[harness handoff pack](docs/harness-handoff.md).
 
 ## Who is building this
 
