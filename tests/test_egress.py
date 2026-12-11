@@ -1,5 +1,6 @@
 import ipaddress
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -11,6 +12,7 @@ from bench_switchback.config import EgressConfig
 from bench_switchback.egress import (
     DISAGREEMENT,
     INCOMPLETE,
+    INVALID_CONFIG,
     MALFORMED,
     QUORUM_NOT_MET,
     TIMEOUT,
@@ -52,8 +54,16 @@ class FakeTransport:
         return reply
 
 
+OTHER = "https://delta.example/json"
+
+
 def verify_one(body, source=A):
-    return verify_exit(config(sources=(source,), quorum=1), FakeTransport({source: body}), now=1.0)
+    """Run one body through two agreeing sources: quorum 1 is not a valid config."""
+    return verify_exit(
+        config(sources=(source, OTHER), quorum=2),
+        FakeTransport({source: body, OTHER: body}),
+        now=1.0,
+    )
 
 
 def exit_of(address, **overrides):
@@ -186,6 +196,48 @@ class ParseTest(unittest.TestCase):
         self.assertIn("over", result.detail)
 
 
+class ConfigGateTest(unittest.TestCase):
+    """verify_exit is public: a hand-built config must pass the same gate."""
+
+    def refused(self, cfg, detail_fragment):
+        transport = FakeTransport({A: IPV4})
+        result = verify_exit(cfg, transport)
+        self.assertEqual(result.kind, INVALID_CONFIG)
+        self.assertIn(detail_fragment, result.detail)
+        self.assertEqual(transport.calls, [], "an invalid config must not touch the network")
+
+    def test_minority_quorum_is_refused(self):
+        self.refused(EgressConfig(sources=(A, B, C), quorum=1), "not a majority")
+
+    def test_single_source_is_refused(self):
+        self.refused(EgressConfig(sources=(A,), quorum=1), "at least two")
+
+    def test_duplicate_host_is_refused(self):
+        self.refused(
+            EgressConfig(sources=(A, "https://alpha.example/other"), quorum=2),
+            "repeats host",
+        )
+
+    def test_quorum_above_the_source_count_is_refused(self):
+        self.refused(EgressConfig(sources=(A, B), quorum=3), "more than")
+
+    def test_non_https_source_is_refused(self):
+        self.refused(
+            EgressConfig(sources=("http://alpha.example/json", B), quorum=2),
+            "must be https",
+        )
+
+    def test_zero_timeout_is_refused(self):
+        self.refused(config(sources=(A, B), timeout_s=0), "timeout_s")
+
+    def test_bad_proxy_is_refused(self):
+        self.refused(config(sources=(A, B), proxy="https://127.0.0.1:8080"), "socks5")
+
+    def test_valid_config_still_verifies(self):
+        result = verify_exit(config(), FakeTransport({A: IPV4, B: IPV4_OTHER, C: TRACE}))
+        self.assertIsInstance(result, egress.VerifiedExit)
+
+
 class QuorumTest(unittest.TestCase):
     def test_two_of_three_sources_agree_with_one_timeout(self):
         transport = FakeTransport({A: IPV4, B: IPV4_OTHER, C: TimeoutError("slow")})
@@ -304,8 +356,8 @@ class QuorumTest(unittest.TestCase):
 
     def test_no_sources_is_a_typed_failure(self):
         result = verify_exit(config(sources=(), quorum=1), FakeTransport({}))
-        self.assertEqual(result.kind, QUORUM_NOT_MET)
-        self.assertIn("no egress sources", result.detail)
+        self.assertEqual(result.kind, INVALID_CONFIG)
+        self.assertIn("at least two independent sources", result.detail)
 
 
 class CompareTest(unittest.TestCase):
@@ -328,6 +380,49 @@ class CompareTest(unittest.TestCase):
 
     def test_different_64_is_a_change(self):
         self.assertTrue(compare_exit(exit_of("2a09:bac5:1234:5678::1"), "2a09:bac5:aaaa:bbbb::1").changed)
+
+    def test_inconsistent_prefix_cannot_claim_a_match(self):
+        broken = exit_of("198.51.100.9", prefix="203.0.113.7")
+        result = compare_exit(broken, "203.0.113.7")
+        self.assertFalse(result.changed)
+        self.assertIn("inconsistent", result.detail)
+        self.assertIn("prefix", result.detail)
+
+    def test_inconsistent_prefix_cannot_claim_a_change(self):
+        broken = exit_of("203.0.113.7", prefix="198.51.100.0/24")
+        result = compare_exit(broken, "203.0.113.7")
+        self.assertFalse(result.changed)
+        self.assertIn("inconsistent", result.detail)
+
+    def test_inconsistent_family_cannot_claim_a_change(self):
+        broken = exit_of("203.0.113.7", family="ipv6")
+        result = compare_exit(broken, "198.51.100.9")
+        self.assertFalse(result.changed)
+        self.assertIn("family", result.detail)
+
+    def test_ipv6_exit_without_its_64_is_inconsistent(self):
+        broken = exit_of("2a09:bac5:1234:5678::1", prefix=None)
+        result = compare_exit(broken, "2a09:bac5:aaaa:bbbb::1")
+        self.assertFalse(result.changed)
+        self.assertIn("inconsistent", result.detail)
+
+    def test_unparsable_verified_address_is_refused(self):
+        broken = exit_of("203.0.113.7")
+        broken = VerifiedExit(
+            address="not-an-ip",
+            family=broken.family,
+            prefix=broken.prefix,
+            country=broken.country,
+            asn=broken.asn,
+            warp=broken.warp,
+            via=broken.via,
+            sources=broken.sources,
+            answers=broken.answers,
+            checked_at=broken.checked_at,
+        )
+        result = compare_exit(broken, "203.0.113.7")
+        self.assertFalse(result.changed)
+        self.assertIn("not an IP address", result.detail)
 
     def test_unparsable_previous_exit_cannot_prove_a_change(self):
         result = compare_exit(exit_of("203.0.113.7"), "unknown")
@@ -353,6 +448,28 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(exit_key("2a09:bac5:1:2::3"), "2a09:bac5:1:2::/64")
         self.assertEqual(exit_key("203.0.113.7"), "203.0.113.7")
         self.assertIsNone(exit_key("not-an-ip"))
+
+
+def read_response(sock, limit=100):
+    return egress._read_response(sock, limit, time.monotonic() + 5.0, 5.0)
+
+
+class TrickleSocket:
+    """A peer that sends one byte, waits, and sends another, forever."""
+
+    def __init__(self, delay=0.05, chunk=b"x"):
+        self.delay = delay
+        self.chunk = chunk
+        self.calls = 0
+        self.timeout = None
+
+    def settimeout(self, value):
+        self.timeout = value
+
+    def recv(self, size):
+        time.sleep(self.delay)
+        self.calls += 1
+        return self.chunk
 
 
 class FakeSocket:
@@ -382,48 +499,95 @@ class FakeSocket:
 class ResponseReaderTest(unittest.TestCase):
     def test_content_length_body(self):
         sock = FakeSocket([b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"])
-        self.assertEqual(egress._read_response(sock, 100), b"hello")
+        self.assertEqual(read_response(sock), b"hello")
 
     def test_body_split_across_reads(self):
         sock = FakeSocket(
             [b"HTTP/1.1 200 OK\r\nContent-", b"Length: 5\r\n\r\nhe", b"llo"]
         )
-        self.assertEqual(egress._read_response(sock, 100), b"hello")
+        self.assertEqual(read_response(sock), b"hello")
 
     def test_chunked_body(self):
         sock = FakeSocket(
             [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"]
         )
-        self.assertEqual(egress._read_response(sock, 100), b"hello")
+        self.assertEqual(read_response(sock), b"hello")
 
     def test_body_until_close_without_a_length(self):
         sock = FakeSocket([b"HTTP/1.1 200 OK\r\n\r\nbody"])
-        self.assertEqual(egress._read_response(sock, 100), b"body")
+        self.assertEqual(read_response(sock), b"body")
 
     def test_http_error_is_unreachable(self):
         sock = FakeSocket([b"HTTP/1.1 503 Service Unavailable\r\n\r\n"])
         with self.assertRaises(egress._FetchError) as caught:
-            egress._read_response(sock, 100)
+            read_response(sock)
         self.assertEqual(caught.exception.kind, UNREACHABLE)
         self.assertIn("503", caught.exception.detail)
 
     def test_content_length_over_the_limit_is_malformed(self):
         sock = FakeSocket([b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n"])
         with self.assertRaises(egress._FetchError) as caught:
-            egress._read_response(sock, 100)
+            read_response(sock)
         self.assertEqual(caught.exception.kind, MALFORMED)
 
     def test_bad_status_line_is_malformed(self):
         sock = FakeSocket([b"SMTP ready\r\n\r\n"])
         with self.assertRaises(egress._FetchError) as caught:
-            egress._read_response(sock, 100)
+            read_response(sock)
         self.assertEqual(caught.exception.kind, MALFORMED)
+
+
+class DeadlineTest(unittest.TestCase):
+    def test_trickling_peer_cannot_extend_a_header_read(self):
+        sock = TrickleSocket(delay=0.05)
+        reader = egress._Reader(sock, time.monotonic() + 0.2, 5.0)
+        started = time.monotonic()
+        with self.assertRaises(egress._FetchError) as caught:
+            reader.read_until(b"\r\n", 10000)
+        elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.kind, TIMEOUT)
+        self.assertLess(elapsed, 1.0)
+        self.assertLess(sock.calls, 10)
+
+    def test_trickling_peer_cannot_extend_a_handshake_read(self):
+        sock = TrickleSocket(delay=0.05)
+        with self.assertRaises(egress._FetchError) as caught:
+            egress._recv_exact(sock, 5, time.monotonic() + 0.2, 5.0)
+        self.assertEqual(caught.exception.kind, TIMEOUT)
+
+    def test_trickling_peer_cannot_extend_a_fixed_length_body(self):
+        class HeadThenTrickle:
+            def __init__(self, head):
+                self.head = head
+
+            def settimeout(self, value):
+                pass
+
+            def recv(self, size):
+                if self.head:
+                    chunk, self.head = self.head[:size], self.head[size:]
+                    return chunk
+                time.sleep(0.05)
+                return b"x"
+
+        sock = HeadThenTrickle(b"HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\nhe")
+        started = time.monotonic()
+        with self.assertRaises(egress._FetchError) as caught:
+            egress._read_response(sock, 5000, time.monotonic() + 0.2, 5.0)
+        self.assertEqual(caught.exception.kind, TIMEOUT)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_expired_deadline_is_a_timeout(self):
+        with self.assertRaises(egress._FetchError) as caught:
+            egress._remaining(time.monotonic() - 1.0, 5.0)
+        self.assertEqual(caught.exception.kind, TIMEOUT)
+        self.assertIn("deadline", caught.exception.detail)
 
 
 class HandshakeTest(unittest.TestCase):
     def test_socks5_sends_the_host_name_and_the_port(self):
         sock = FakeSocket([b"\x05\x00", b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50"])
-        egress._socks5_handshake(sock, "alpha.example", 443)
+        egress._socks5_handshake(sock, "alpha.example", 443, time.monotonic() + 5.0, 5.0)
         self.assertEqual(sock.sent[0], b"\x05\x01\x00")
         self.assertIn(b"alpha.example", sock.sent[1])
         self.assertTrue(sock.sent[1].endswith(b"\x01\xbb"))
@@ -431,30 +595,30 @@ class HandshakeTest(unittest.TestCase):
     def test_socks5_refusal_is_unreachable(self):
         sock = FakeSocket([b"\x05\x00", b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00"])
         with self.assertRaises(egress._FetchError) as caught:
-            egress._socks5_handshake(sock, "alpha.example", 443)
+            egress._socks5_handshake(sock, "alpha.example", 443, time.monotonic() + 5.0, 5.0)
         self.assertEqual(caught.exception.kind, UNREACHABLE)
 
     def test_socks5_version_mismatch_is_malformed(self):
         sock = FakeSocket([b"\x04\x00"])
         with self.assertRaises(egress._FetchError) as caught:
-            egress._socks5_handshake(sock, "alpha.example", 443)
+            egress._socks5_handshake(sock, "alpha.example", 443, time.monotonic() + 5.0, 5.0)
         self.assertEqual(caught.exception.kind, MALFORMED)
 
     def test_socks5_auth_required_is_unreachable(self):
         sock = FakeSocket([b"\x05\x02"])
         with self.assertRaises(egress._FetchError) as caught:
-            egress._socks5_handshake(sock, "alpha.example", 443)
+            egress._socks5_handshake(sock, "alpha.example", 443, time.monotonic() + 5.0, 5.0)
         self.assertEqual(caught.exception.kind, UNREACHABLE)
 
     def test_http_connect_success(self):
         sock = FakeSocket([b"HTTP/1.1 200 Connection established\r\n\r\n"])
-        egress._http_connect(sock, "alpha.example", 443)
+        egress._http_connect(sock, "alpha.example", 443, time.monotonic() + 5.0, 5.0)
         self.assertTrue(sock.sent[0].startswith(b"CONNECT alpha.example:443 "))
 
     def test_http_connect_refused_is_unreachable(self):
         sock = FakeSocket([b"HTTP/1.1 403 Forbidden\r\n\r\n"])
         with self.assertRaises(egress._FetchError) as caught:
-            egress._http_connect(sock, "alpha.example", 443)
+            egress._http_connect(sock, "alpha.example", 443, time.monotonic() + 5.0, 5.0)
         self.assertEqual(caught.exception.kind, UNREACHABLE)
 
     def test_proxy_with_an_unsupported_scheme_is_malformed_before_connecting(self):

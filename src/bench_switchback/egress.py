@@ -42,8 +42,17 @@ MALFORMED = "malformed"
 DISAGREEMENT = "disagreement"
 QUORUM_NOT_MET = "quorum_not_met"
 INCOMPLETE = "incomplete"
+INVALID_CONFIG = "invalid_config"
 
-FAILURE_KINDS = (UNREACHABLE, TIMEOUT, MALFORMED, DISAGREEMENT, QUORUM_NOT_MET, INCOMPLETE)
+FAILURE_KINDS = (
+    UNREACHABLE,
+    TIMEOUT,
+    MALFORMED,
+    DISAGREEMENT,
+    QUORUM_NOT_MET,
+    INCOMPLETE,
+    INVALID_CONFIG,
+)
 
 # Body text kept with an answer for the ledger and the doctor report.
 MAX_RAW_CHARS = 4000
@@ -255,6 +264,45 @@ def _clear_failure_kind(failures: list[tuple[str, str, str]]) -> str:
     return kinds.pop() if len(kinds) == 1 else QUORUM_NOT_MET
 
 
+def _config_issue(config: EgressConfig) -> str | None:
+    """The rules a config must meet before it can verify anything.
+
+    The parser enforces these for a config file. This check repeats them here
+    because `verify_exit` is a public API: a hand-built EgressConfig must not
+    buy a verified exit with a quorum the parser would have rejected.
+    """
+    sources = tuple(config.sources)
+    if len(sources) < 2:
+        return "at least two independent sources are required"
+    hosts: set[str] = set()
+    for source in sources:
+        try:
+            parts = urlsplit(source)
+            parts.port
+        except ValueError:
+            return f"source {source!r} is not a valid URL"
+        if parts.scheme != "https" or not parts.hostname:
+            return f"source {source!r} must be https with a host"
+        host = parts.hostname.lower()
+        if host in hosts:
+            return f"source {source!r} repeats host {host!r}; quorum needs independent sources"
+        hosts.add(host)
+    if config.quorum > len(sources):
+        return f"quorum {config.quorum} is more than the {len(sources)} configured sources"
+    if config.quorum < len(sources) // 2 + 1:
+        return (
+            f"quorum {config.quorum} is not a majority of {len(sources)} sources; "
+            "a minority could verify an exit"
+        )
+    if config.timeout_s <= 0:
+        return "timeout_s must be positive"
+    if config.max_body_bytes <= 0:
+        return "max_body_bytes must be positive"
+    if config.proxy:
+        return _proxy_issue(config.proxy)
+    return None
+
+
 def verify_exit(
     config: EgressConfig,
     transport: Transport | None = None,
@@ -268,11 +316,12 @@ def verify_exit(
     supply its own SOCKS5/HTTP endpoint.
     """
     checked_at = time.time() if now is None else now
+    issue = _config_issue(config)
+    if issue is not None:
+        return EgressFailure(INVALID_CONFIG, f"egress config: {issue}", (), checked_at)
     sources = tuple(config.sources)
     endpoint = (config.proxy or None) if proxy is None else (proxy or None)
-    if not sources:
-        return EgressFailure(QUORUM_NOT_MET, "no egress sources are configured", (), checked_at)
-    quorum = config.quorum if config.quorum > 0 else 1
+    quorum = config.quorum
     fetcher = transport or HttpTransport()
 
     answers: list[SourceAnswer] = []
@@ -373,8 +422,33 @@ def compare_exit(
     previous: str | None,
     expected: str | None = None,
 ) -> ExitChange:
-    """An exit counts as changed only against a recorded or expected value."""
-    current_key = current.prefix or current.address
+    """An exit counts as changed only against a recorded or expected value.
+
+    The comparison key comes from `current.address`, never from the metadata a
+    caller supplied. A family or prefix that does not match the address is
+    refused outright, so a hand-built VerifiedExit cannot claim a match or a
+    change it does not have.
+    """
+    current_key = exit_key(current.address)
+    if current_key is None:
+        return ExitChange(False, f"verified exit address {current.address!r} is not an IP address")
+    parsed = ipaddress.ip_address(current.address.strip())
+    wanted_family = "ipv6" if parsed.version == 6 else "ipv4"
+    wanted_prefix = (
+        str(ipaddress.IPv6Network(f"{parsed}/64", strict=False)) if parsed.version == 6 else None
+    )
+    if current.family != wanted_family:
+        return ExitChange(
+            False,
+            f"verified exit metadata is inconsistent: family {current.family!r} "
+            f"for {current.address}",
+        )
+    if current.prefix != wanted_prefix:
+        return ExitChange(
+            False,
+            f"verified exit metadata is inconsistent: prefix {current.prefix!r} "
+            f"for {current.address}",
+        )
     if expected is not None:
         wanted = exit_key(expected)
         if wanted is None:
@@ -396,17 +470,36 @@ _MAX_HEAD = 65536
 _MAX_LINE = 8192
 
 
-class _Reader:
-    """Buffered reads over a socket, so headers and bodies can share a buffer."""
+def _remaining(deadline: float, timeout_s: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise _FetchError(TIMEOUT, f"request exceeded its {timeout_s:g}s deadline")
+    return remaining
 
-    def __init__(self, sock: Any, buffer: bytes = b""):
+
+def _send(sock: Any, data: bytes, deadline: float, timeout_s: float) -> None:
+    sock.settimeout(_remaining(deadline, timeout_s))
+    sock.sendall(data)
+
+
+class _Reader:
+    """Buffered reads over a socket, under one deadline for the whole request.
+
+    Each read shrinks the socket timeout to the time left, so a peer that
+    trickles one byte per timeout cannot extend the request forever.
+    """
+
+    def __init__(self, sock: Any, deadline: float, timeout_s: float, buffer: bytes = b""):
         self._sock = sock
+        self._deadline = deadline
+        self._timeout_s = timeout_s
         self._buffer = buffer
 
     def buffered(self) -> bool:
         return bool(self._buffer)
 
     def _fill(self) -> bool:
+        self._sock.settimeout(_remaining(self._deadline, self._timeout_s))
         chunk = self._sock.recv(4096)
         if not chunk:
             return False
@@ -468,8 +561,8 @@ def _read_chunked(reader: _Reader, max_bytes: int) -> bytes:
             raise _FetchError(MALFORMED, "chunk is not terminated by CRLF")
 
 
-def _read_response(sock: Any, max_bytes: int) -> bytes:
-    reader = _Reader(sock)
+def _read_response(sock: Any, max_bytes: int, deadline: float, timeout_s: float) -> bytes:
+    reader = _Reader(sock, deadline, timeout_s)
     status = _status_code(reader.read_until(b"\r\n", _MAX_LINE))
     headers: dict[bytes, bytes] = {}
     head_size = 0
@@ -498,9 +591,10 @@ def _read_response(sock: Any, max_bytes: int) -> bytes:
     return reader.read_to_end(max_bytes)
 
 
-def _recv_exact(sock: Any, count: int) -> bytes:
+def _recv_exact(sock: Any, count: int, deadline: float, timeout_s: float) -> bytes:
     data = b""
     while len(data) < count:
+        sock.settimeout(_remaining(deadline, timeout_s))
         chunk = sock.recv(count - len(data))
         if not chunk:
             raise _FetchError(UNREACHABLE, "proxy closed the connection mid-handshake")
@@ -514,9 +608,11 @@ def _authority(host: str, port: int) -> str:
     return host if port == 443 else f"{host}:{port}"
 
 
-def _socks5_handshake(sock: Any, host: str, port: int) -> None:
-    sock.sendall(b"\x05\x01\x00")
-    version, method = _recv_exact(sock, 2)
+def _socks5_handshake(
+    sock: Any, host: str, port: int, deadline: float, timeout_s: float
+) -> None:
+    _send(sock, b"\x05\x01\x00", deadline, timeout_s)
+    version, method = _recv_exact(sock, 2, deadline, timeout_s)
     if version != 5:
         raise _FetchError(MALFORMED, f"SOCKS5 proxy answered version {version}")
     if method != 0:
@@ -527,8 +623,13 @@ def _socks5_handshake(sock: Any, host: str, port: int) -> None:
         raise _FetchError(MALFORMED, f"cannot encode host {host!r} for SOCKS5") from None
     if len(name) > 255:
         raise _FetchError(MALFORMED, "host name is too long for SOCKS5")
-    sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + port.to_bytes(2, "big"))
-    reply = _recv_exact(sock, 4)
+    _send(
+        sock,
+        b"\x05\x01\x00\x03" + bytes([len(name)]) + name + port.to_bytes(2, "big"),
+        deadline,
+        timeout_s,
+    )
+    reply = _recv_exact(sock, 4, deadline, timeout_s)
     if reply[0] != 5:
         raise _FetchError(MALFORMED, f"SOCKS5 reply has version {reply[0]}")
     if reply[1] != 0:
@@ -539,17 +640,19 @@ def _socks5_handshake(sock: Any, host: str, port: int) -> None:
     elif address_type == 4:
         remainder = 16
     elif address_type == 3:
-        remainder = _recv_exact(sock, 1)[0]
+        remainder = _recv_exact(sock, 1, deadline, timeout_s)[0]
     else:
         raise _FetchError(MALFORMED, f"SOCKS5 reply has address type {address_type}")
-    _recv_exact(sock, remainder + 2)
+    _recv_exact(sock, remainder + 2, deadline, timeout_s)
 
 
-def _http_connect(sock: Any, host: str, port: int) -> None:
+def _http_connect(
+    sock: Any, host: str, port: int, deadline: float, timeout_s: float
+) -> None:
     # CONNECT always names the port, even 443; only a Host header may omit it.
     target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    sock.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
-    reader = _Reader(sock)
+    _send(sock, f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"), deadline, timeout_s)
+    reader = _Reader(sock, deadline, timeout_s)
     status = _status_code(reader.read_until(b"\r\n", _MAX_LINE))
     while reader.read_until(b"\r\n", _MAX_LINE):
         pass
@@ -568,27 +671,33 @@ def _connect(host: str, port: int, timeout: float) -> Any:
         raise _FetchError(UNREACHABLE, f"connect to {host}:{port}: {exc}") from None
 
 
-def _proxy_connect(endpoint: str, host: str, port: int, timeout: float) -> Any:
+def _proxy_issue(endpoint: str) -> str | None:
     try:
         parts = urlsplit(endpoint)
-        proxy_port = parts.port
+        port = parts.port
     except ValueError as exc:
-        raise _FetchError(MALFORMED, f"egress proxy {endpoint!r}: {exc}") from None
+        return f"egress proxy {endpoint!r} is not a valid URL ({exc})"
     if parts.scheme not in ("socks5", "socks5h", "http"):
-        raise _FetchError(
-            MALFORMED, f"egress proxy {endpoint!r}: scheme must be socks5, socks5h or http"
-        )
-    if not parts.hostname:
-        raise _FetchError(MALFORMED, f"egress proxy {endpoint!r}: no host")
-    if proxy_port is None:
-        proxy_port = 1080 if parts.scheme.startswith("socks5") else 8080
-    sock = _connect(parts.hostname, proxy_port, timeout)
+        return f"egress proxy {endpoint!r} must use socks5, socks5h or http"
+    if not parts.hostname or port is None:
+        return f"egress proxy {endpoint!r} needs a host and a port"
+    return None
+
+
+def _proxy_connect(
+    endpoint: str, host: str, port: int, timeout_s: float, deadline: float
+) -> Any:
+    issue = _proxy_issue(endpoint)
+    if issue is not None:
+        raise _FetchError(MALFORMED, issue)
+    parts = urlsplit(endpoint)
+    proxy_port = parts.port or (1080 if parts.scheme.startswith("socks5") else 8080)
+    sock = _connect(parts.hostname, proxy_port, timeout_s)
     try:
-        sock.settimeout(timeout)
         if parts.scheme.startswith("socks5"):
-            _socks5_handshake(sock, host, port)
+            _socks5_handshake(sock, host, port, deadline, timeout_s)
         else:
-            _http_connect(sock, host, port)
+            _http_connect(sock, host, port, deadline, timeout_s)
     except BaseException:
         sock.close()
         raise
@@ -629,6 +738,7 @@ class HttpTransport:
             raise _FetchError(UNREACHABLE, f"{url}: {type(exc).__name__}: {exc}") from None
 
     def _fetch(self, url: str, timeout_s: float, proxy: str | None, max_bytes: int) -> bytes:
+        deadline = time.monotonic() + timeout_s
         try:
             parts = urlsplit(url)
             port = parts.port or 443
@@ -642,12 +752,16 @@ class HttpTransport:
         path = parts.path or "/"
         if parts.query:
             path = f"{path}?{parts.query}"
-        sock = _proxy_connect(proxy, host, port, timeout_s) if proxy else _connect(host, port, timeout_s)
+        sock = (
+            _proxy_connect(proxy, host, port, timeout_s, deadline)
+            if proxy
+            else _connect(host, port, timeout_s)
+        )
         try:
-            sock.settimeout(timeout_s)
+            sock.settimeout(_remaining(deadline, timeout_s))
             context = ssl.create_default_context()
             with context.wrap_socket(sock, server_hostname=host) as tls:
-                tls.sendall(_request(host, port, path))
-                return _read_response(tls, max_bytes)
+                _send(tls, _request(host, port, path), deadline, timeout_s)
+                return _read_response(tls, max_bytes, deadline, timeout_s)
         finally:
             sock.close()

@@ -70,15 +70,23 @@ the result to the state machine, which commits it through `StateStore.commit`.
 - Quorum is a majority of the configured sources and is a floor, not a vote:
   every usable answer must agree on the exit address, country, ASN and warp
   flag. Disagreement is a typed failure that carries every answer. Nothing is
-  averaged and no majority hides a lying source.
+  averaged and no majority hides a lying source. `verify_exit` repeats the
+  config gate itself (two independent hosts, majority quorum, positive
+  timeout), so a hand-built config cannot buy a verified exit.
+- A change is compared on a key derived from the verified address, not from
+  the metadata beside it. An inconsistent family or prefix is refused instead
+  of trusted.
 - Answers are JSON objects or `key=value` lines (Cloudflare trace). Country is
   read only from ISO-style keys; a full country name is never guessed.
 - IPv6 is recorded with its /64 prefix, and a change is compared on the /64;
   IPv4 is compared on the address. An exit is changed only against the
   recorded previous exit or an explicitly expected value.
+- One request has one deadline. Each socket operation gets only the time left
+  in it, so a peer that trickles one byte per timeout cannot extend a fetch.
 - Failures are values with a kind: `unreachable`, `timeout`, `malformed`,
-  `disagreement`, `quorum_not_met`, `incomplete`. No exception escapes
-  `verify_exit`, and no failure is reported as a verified exit.
+  `disagreement`, `quorum_not_met`, `incomplete`, `invalid_config`. No
+  exception escapes `verify_exit`, and no failure is reported as a verified
+  exit.
 
 ## Rotation pipeline
 
